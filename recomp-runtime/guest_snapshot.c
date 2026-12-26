@@ -18,7 +18,12 @@ uint8_t *recomp_guest_ram_allocate(size_t size, bool *write_watch)
     return VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
 #else
     *write_watch = false;
-    return calloc(size, 1u);
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, 4096u, size) != 0 || ptr == NULL) {
+        return NULL;
+    }
+    memset(ptr, 0, size);
+    return (uint8_t *)ptr;
 #endif
 }
 

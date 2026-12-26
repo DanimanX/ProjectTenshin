@@ -3187,8 +3187,8 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
         return RECOMP_D3D_PRESENTER_HOST_FAILURE;
     }
 
-#ifdef _WIN32
-    // SPIR-V alone selects Vulkan; Direct3D 12 would need DXIL.
+#if defined(_WIN32) || defined(__ANDROID__)
+    // SPIR-V alone selects Vulkan; Direct3D 12 would need DXIL and Android uses Vulkan.
     const SDL_GPUShaderFormat formats = SDL_GPU_SHADERFORMAT_SPIRV;
 #else
     const SDL_GPUShaderFormat formats = SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_SPIRV;

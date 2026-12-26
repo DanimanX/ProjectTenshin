@@ -168,10 +168,11 @@ void remove_tree(const fs::path &path)
 #else
     /* Unlinking needs write access to the parent, so open read-only directories. */
     if (exists_plain(path) && fs::is_directory(path)) {
-        fs::permissions(path, fs::perms::owner_all, fs::perm_options::add);
-        for (const auto &entry : fs::recursive_directory_iterator(path))
-            if (entry.is_directory())
-                fs::permissions(entry.path(), fs::perms::owner_all, fs::perm_options::add);
+        std::error_code perm_ec;
+        fs::permissions(path, fs::perms::owner_all, fs::perm_options::add, perm_ec);
+        for (const auto &entry : fs::recursive_directory_iterator(path, perm_ec))
+            if (entry.is_directory(perm_ec))
+                fs::permissions(entry.path(), fs::perms::owner_all, fs::perm_options::add, perm_ec);
     }
     fs::remove_all(path);
 #endif
@@ -213,7 +214,7 @@ void write_file(const fs::path &path, std::string_view data)
    with no rollback. */
 void sync_to_disk(const fs::path &path)
 {
-#if !defined(_WIN32) && !defined(__SWITCH__)
+#if !defined(_WIN32) && !defined(__SWITCH__) && !defined(__ANDROID__)
     for (const fs::path &target : {path, path.parent_path()}) {
         const int fd = open(target.c_str(), O_RDONLY | O_CLOEXEC);
         require(fd >= 0);
@@ -556,7 +557,7 @@ extern "C" bool recomp_save_initialize(const char *disc_root)
         if (exists_plain(lock_path)) require(fs::is_regular_file(lock_path));
         journal_lock = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
         require(journal_lock >= 0);
-#if !defined(__SWITCH__)
+#if !defined(__SWITCH__) && !defined(__ANDROID__)
         require(flock(journal_lock, LOCK_EX | LOCK_NB) == 0);
 #endif
 #endif

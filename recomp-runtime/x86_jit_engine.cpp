@@ -147,7 +147,7 @@ struct JitEngineState {
     uc_engine *uc = nullptr;
     uint8_t *ram = nullptr;
     size_t ram_size = 0;
-    std::vector<uint8_t> thunk_page;
+    uint8_t *thunk_page = nullptr;
     std::vector<uc_hook> hooks;
     TrapKind trap_kind = TRAP_NONE;
     uint32_t trap_va = 0;
@@ -539,10 +539,22 @@ int recomp_jit_init(
         return -1;
     }
 
-    /* Map 64 KiB trampoline/sentinel page filled with 0xCC (INT3). */
-    g_jit.thunk_page.assign(kThunkPageSize, 0xCCu);
+    /* Map 64 KiB page-aligned trampoline/sentinel page filled with 0xCC (INT3). */
+    void *aligned_thunk = nullptr;
+#ifdef _WIN32
+    aligned_thunk = _aligned_malloc(kThunkPageSize, 4096u);
+#else
+    if (posix_memalign(&aligned_thunk, 4096u, kThunkPageSize) != 0) aligned_thunk = nullptr;
+#endif
+    if (aligned_thunk == nullptr) {
+        std::fprintf(stderr, "recomp jit: thunk page allocation failed\n");
+        recomp_jit_shutdown();
+        return -1;
+    }
+    g_jit.thunk_page = static_cast<uint8_t *>(aligned_thunk);
+    std::memset(g_jit.thunk_page, 0xCC, kThunkPageSize);
     err = uc_mem_map_ptr(g_jit.uc, kThunkPageBase, kThunkPageSize,
-                         UC_PROT_READ | UC_PROT_EXEC, g_jit.thunk_page.data());
+                         UC_PROT_READ | UC_PROT_EXEC, g_jit.thunk_page);
     if (err != UC_ERR_OK) {
         std::fprintf(stderr, "recomp jit: map thunk page failed: %s\n", uc_strerror(err));
         recomp_jit_shutdown();
@@ -621,7 +633,14 @@ void recomp_jit_shutdown(void)
         uc_close(g_jit.uc);
         g_jit.uc = nullptr;
     }
-    g_jit.thunk_page.clear();
+    if (g_jit.thunk_page != nullptr) {
+#ifdef _WIN32
+        _aligned_free(g_jit.thunk_page);
+#else
+        std::free(g_jit.thunk_page);
+#endif
+        g_jit.thunk_page = nullptr;
+    }
     g_jit.ram = nullptr;
     g_jit.ram_size = 0;
     g_jit.call_depth = 0;

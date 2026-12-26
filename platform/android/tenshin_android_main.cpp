@@ -44,7 +44,7 @@ extern "C" int recomp_runtime_test_entry(int argc, char **argv);
 #endif
 
 #ifndef TENSHIN_VERSION
-#define TENSHIN_VERSION "1.3.2"
+#define TENSHIN_VERSION "1.3.3"
 #endif
 
 namespace {
@@ -433,6 +433,17 @@ int main(int argc, char **argv) {
     std::filesystem::create_directories(spirv_dir, ec);
     std::filesystem::create_directories(tmp_dir, ec);
 
+#ifdef __ANDROID__
+    // Persist stdout/stderr to <externalFilesDir>/last_run.log so any boot error is inspectable.
+    const std::string log_path = ext_root + "/last_run.log";
+    if (FILE *lf = std::freopen(log_path.c_str(), "w", stderr)) {
+        std::setvbuf(lf, nullptr, _IOLBF, 0);
+    }
+    __android_log_print(ANDROID_LOG_INFO, "ProjectTenshin",
+                        "Starting v%s disc_dir=%s log=%s", TENSHIN_VERSION,
+                        disc_dir.c_str(), log_path.c_str());
+#endif
+
     AndroidSettings settings = loadSettings(settings_path);
     applyRuntimeEnv(settings, spirv_dir, tmp_dir);
 
@@ -448,8 +459,14 @@ int main(int argc, char **argv) {
         }
     }
     if (xbe.empty()) {
+#ifdef __ANDROID__
+        __android_log_print(ANDROID_LOG_ERROR, "ProjectTenshin", "No default.xbe found in %s", disc_dir.c_str());
+#endif
         return 1;
     }
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "ProjectTenshin", "Launching runner with xbe=%s", xbe.c_str());
+#endif
     projecttenshin::host::pin_guest_thread_performance_cluster();
     std::vector<std::string> owned = {"doa3_android", "--xbe", xbe};
     std::vector<char *> cargv;
