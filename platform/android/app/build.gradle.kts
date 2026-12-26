@@ -21,6 +21,9 @@ val tenshinProgramEbp = (project.findProperty("tenshinProgramEbp") as String?)
     ?: ""
 val tenshinDoa3Jp = (project.findProperty("tenshinDoa3Jp") as String?) ?: "OFF"
 val tenshinDoa3Eur = (project.findProperty("tenshinDoa3Eur") as String?) ?: "OFF"
+val tenshinShadercLib = (project.findProperty("tenshinShadercLib") as String?)
+    ?: System.getenv("TENSHIN_SHADERC_LIB")
+    ?: ""
 
 val releaseKeystore = System.getenv("PROJECTTENSHIN_KEYSTORE")?.takeIf { it.isNotBlank() }?.let { file(it) }
 val releaseStorePassword = System.getenv("PROJECTTENSHIN_KEYSTORE_PASSWORD")
@@ -53,10 +56,14 @@ android {
                     "-DANDROID_STL=c++_shared",
                     "-DCMAKE_BUILD_TYPE=Release",
                     "-DRECOMP_APP_VERSION=$tenshinVersionName",
-                    "-DRECOMP_SDL3_SRC=$tenshinSdl3Src"
+                    "-DRECOMP_SDL3_SRC=$tenshinSdl3Src",
+                    "-DRECOMP_NETPLAY_VERSION=android-$tenshinVersionName"
                 )
                 if (tenshinImGuiSrc.isNotBlank()) {
                     args += "-DFETCHCONTENT_SOURCE_DIR_IMGUI=$tenshinImGuiSrc"
+                }
+                if (tenshinShadercLib.isNotBlank()) {
+                    args += "-DRECOMP_SHADERC_STATIC_LIB=$tenshinShadercLib"
                 }
                 if (tenshinProgramDir.isNotBlank() && tenshinProgramManifest.isNotBlank()) {
                     args += "-DRECOMP_PROGRAM_DIR=$tenshinProgramDir"
@@ -66,7 +73,6 @@ android {
                     }
                     args += "-DRECOMP_DOA3_JP=$tenshinDoa3Jp"
                     args += "-DRECOMP_DOA3_EUR=$tenshinDoa3Eur"
-                    args += "-DRECOMP_NETPLAY_VERSION=android-$tenshinVersionName"
                 }
                 arguments += args
                 cFlags += listOf("-O2", "-DNDEBUG")

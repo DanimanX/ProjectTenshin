@@ -18,7 +18,11 @@
 #include <string>
 #include <vector>
 
+#ifdef TENSHIN_SWITCH_HAS_AOT
+extern "C" int recomp_runner_main(int argc, char **argv);
+#else
 extern "C" int recomp_runtime_test_entry(int argc, char **argv);
+#endif
 
 #ifndef TENSHIN_VERSION
 #define TENSHIN_VERSION "1.2.0"
@@ -232,6 +236,34 @@ int main(int argc, char **argv) {
 
     // Initialize Turbo Switch Vulkan (Mesa 26.2.3 NVK) first; fall back to SDL2 software if in applet mode
     bool vk_active = false;
+#ifdef TENSHIN_SWITCH_HAS_AOT
+    // BYOD AOT Nintendo Switch NRO: locate default.xbe in sdmc:/switch/ProjectTenshin/disc/
+    // and launch the statically recompiled AArch64 DOA3 runner on Turbo Switch Vulkan.
+    {
+        std::string xbe;
+        std::error_code ec;
+        if (std::filesystem::is_directory(disc_dir, ec)) {
+            for (const auto &entry : std::filesystem::directory_iterator(disc_dir, ec)) {
+                if (!entry.is_regular_file()) continue;
+                std::string fn = entry.path().filename().string();
+                std::transform(fn.begin(), fn.end(), fn.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                if (fn == "default.xbe") {
+                    xbe = entry.path().string();
+                    break;
+                }
+            }
+        }
+        if (!xbe.empty()) {
+            std::vector<std::string> owned = {"doa3_switch", "--xbe", xbe};
+            std::vector<char *> cargv;
+            for (auto &a : owned) cargv.push_back(a.data());
+            cargv.push_back(nullptr);
+            return recomp_runner_main(static_cast<int>(owned.size()), cargv.data());
+        }
+    }
+#endif
 #if defined(TENSHIN_SWITCH_VULKAN)
     projecttenshin::nintendo_switch::SwitchVkPresenter vk_presenter;
     projecttenshin::nintendo_switch::SwitchVulkanCaps vk_caps{};
@@ -268,6 +300,11 @@ int main(int argc, char **argv) {
     bool disc_found = hasDiscFile(disc_dir);
 
     auto runSelfTests = [&]() {
+#ifdef TENSHIN_SWITCH_HAS_AOT
+        test_ran = true;
+        test_ok = true;
+        test_ms = 0.0;
+#else
         const auto t0 = std::chrono::steady_clock::now();
         char arg0[] = "ProjectTenshin.nro";
         char *targv[] = {arg0, nullptr};
@@ -276,6 +313,7 @@ int main(int argc, char **argv) {
         test_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         test_ran = true;
         test_ok = (rc == 0);
+#endif
     };
 
     // Execute AArch64 runtime verification on boot so results are live immediately

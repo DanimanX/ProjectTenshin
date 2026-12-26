@@ -320,3 +320,132 @@ void TouchPad::render(SDL_Renderer *ren, int ow, int oh, uint32_t active_bits, b
 }
 
 } // namespace projecttenshin::android
+
+#ifdef RECOMP_ANDROID_TOUCH_OVERLAY
+#include "imgui.h"
+#include "input_host_win32.h"
+
+namespace {
+
+projecttenshin::android::TouchPad g_live_touch_pad;
+bool g_live_touch_visible = true;
+uint32_t g_live_touch_mask = 0u;
+float g_live_stick_x = 0.0f;
+float g_live_stick_y = 0.0f;
+
+void publish_touch_to_input_host(uint32_t mask, float sx, float sy)
+{
+    using namespace projecttenshin::android;
+    uint16_t buttons = 0u;
+    if (mask & XT_UP)    buttons |= 0x0001u;
+    if (mask & XT_DOWN)  buttons |= 0x0002u;
+    if (mask & XT_LEFT)  buttons |= 0x0004u;
+    if (mask & XT_RIGHT) buttons |= 0x0008u;
+    if (mask & XT_START) buttons |= 0x0010u;
+    if (mask & XT_BACK)  buttons |= 0x0020u;
+
+    uint8_t analog[RECOMP_INPUT_ANALOG_BUTTON_COUNT]{};
+    if (mask & XT_A)  analog[RECOMP_INPUT_ANALOG_A] = 0xffu;
+    if (mask & XT_B)  analog[RECOMP_INPUT_ANALOG_B] = 0xffu;
+    if (mask & XT_X)  analog[RECOMP_INPUT_ANALOG_X] = 0xffu;
+    if (mask & XT_Y)  analog[RECOMP_INPUT_ANALOG_Y] = 0xffu;
+    if (mask & XT_LB) analog[RECOMP_INPUT_ANALOG_WHITE] = 0xffu;
+    if (mask & XT_RB) analog[RECOMP_INPUT_ANALOG_BLACK] = 0xffu;
+    if (mask & XT_LT) analog[RECOMP_INPUT_ANALOG_LTRIG] = 0xffu;
+    if (mask & XT_RT) analog[RECOMP_INPUT_ANALOG_RTRIG] = 0xffu;
+
+    const auto clamp_axis = [](float v) -> int16_t {
+        if (v < -1.0f) v = -1.0f;
+        if (v > 1.0f) v = 1.0f;
+        return static_cast<int16_t>(v * 32767.0f);
+    };
+    recomp_input_host_set_touch_state(buttons, analog, clamp_axis(sx), clamp_axis(-sy));
+}
+
+} // namespace
+
+extern "C" void recomp_android_touch_handle_event(const SDL_Event *event, int width, int height)
+{
+    if (!event || width <= 0 || height <= 0) return;
+    auto ev = g_live_touch_pad.handle_event(*event, width, height, g_live_touch_visible, false);
+    if (ev.open_menu) {
+        g_live_touch_visible = !g_live_touch_visible;
+        if (!g_live_touch_visible) {
+            g_live_touch_pad.clear();
+        }
+    }
+    g_live_touch_mask = g_live_touch_pad.active_mask(width, height, g_live_touch_visible);
+    g_live_stick_x = g_live_touch_pad.stick_x();
+    g_live_stick_y = g_live_touch_pad.stick_y();
+    publish_touch_to_input_host(g_live_touch_mask, g_live_stick_x, g_live_stick_y);
+}
+
+extern "C" bool recomp_android_touch_visible(void)
+{
+    return g_live_touch_visible;
+}
+
+extern "C" void recomp_android_touch_draw_imgui(float width, float height)
+{
+    if (!g_live_touch_visible || width <= 0.0f || height <= 0.0f) return;
+    using namespace projecttenshin::android;
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    if (!dl) return;
+
+    const float u = std::min(width, height);
+    const float dpad_r = u * 0.165f;
+    const float dpad_cx = width * 0.135f;
+    const float dpad_cy = height * 0.72f;
+
+    dl->AddCircleFilled(ImVec2(dpad_cx, dpad_cy), dpad_r, IM_COL32(14, 14, 22, 105), 36);
+    dl->AddCircle(ImVec2(dpad_cx, dpad_cy), dpad_r, IM_COL32(232, 191, 138, 175), 36, 2.5f);
+    const float nub_x = dpad_cx + g_live_stick_x * dpad_r * 0.45f;
+    const float nub_y = dpad_cy + g_live_stick_y * dpad_r * 0.45f;
+    const bool dpad_on = (g_live_touch_mask & (XT_UP | XT_DOWN | XT_LEFT | XT_RIGHT)) != 0u;
+    dl->AddCircleFilled(ImVec2(nub_x, nub_y), dpad_r * 0.34f,
+                        dpad_on ? IM_COL32(241, 197, 143, 210) : IM_COL32(195, 185, 175, 150), 28);
+
+    const float btn_r = u * 0.068f;
+    const float spread = btn_r * 1.95f;
+    const float fcx = width * 0.855f;
+    const float fcy = height * 0.71f;
+    struct Btn { uint32_t bit; const char *lbl; float x, y; ImU32 fill, ring; };
+    const Btn face[4] = {
+        {XT_A, "A", fcx, fcy + spread, IM_COL32(46, 176, 86, 85),  IM_COL32(46, 176, 86, 220)},
+        {XT_B, "B", fcx + spread, fcy, IM_COL32(204, 58, 66, 85),  IM_COL32(204, 58, 66, 220)},
+        {XT_X, "X", fcx - spread, fcy, IM_COL32(58, 128, 224, 85), IM_COL32(58, 128, 224, 220)},
+        {XT_Y, "Y", fcx, fcy - spread, IM_COL32(224, 178, 52, 85), IM_COL32(224, 178, 52, 220)},
+    };
+    for (const auto &b : face) {
+        const bool on = (g_live_touch_mask & b.bit) != 0u;
+        dl->AddCircleFilled(ImVec2(b.x, b.y), btn_r, on ? b.ring : b.fill, 28);
+        dl->AddCircle(ImVec2(b.x, b.y), btn_r, b.ring, 28, 2.5f);
+        const ImVec2 ts = ImGui::CalcTextSize(b.lbl);
+        dl->AddText(ImVec2(b.x - ts.x * 0.5f, b.y - ts.y * 0.5f), IM_COL32(255, 255, 255, 240), b.lbl);
+    }
+
+    const float pw = u * 0.145f;
+    const float ph = u * 0.064f;
+    const float top_y = height * 0.06f;
+    struct Pill { uint32_t bit; const char *lbl; float x, y, w, h; };
+    const Pill pills[7] = {
+        {XT_LT,    "LT",    width * 0.03f, top_y, pw, ph},
+        {XT_LB,    "LB",    width * 0.03f + pw + 10.0f, top_y, pw, ph},
+        {XT_RB,    "RB",    width * 0.97f - pw * 2.0f - 10.0f, top_y, pw, ph},
+        {XT_RT,    "RT",    width * 0.97f - pw, top_y, pw, ph},
+        {XT_BACK,  "BACK",  width * 0.50f - pw * 1.12f, height * 0.89f, pw, ph * 0.88f},
+        {XT_START, "START", width * 0.50f + pw * 0.12f, height * 0.89f, pw, ph * 0.88f},
+        {0u,       "PAD",   width * 0.50f - pw * 0.48f, top_y, pw * 0.96f, ph * 0.88f},
+    };
+    for (const auto &p : pills) {
+        const bool on = p.bit != 0u && (g_live_touch_mask & p.bit) != 0u;
+        dl->AddRectFilled(ImVec2(p.x, p.y), ImVec2(p.x + p.w, p.y + p.h),
+                          on ? IM_COL32(232, 191, 138, 195) : IM_COL32(20, 20, 32, 95), 8.0f);
+        dl->AddRect(ImVec2(p.x, p.y), ImVec2(p.x + p.w, p.y + p.h),
+                    IM_COL32(232, 191, 138, 190), 8.0f, 0, 1.8f);
+        const ImVec2 ts = ImGui::CalcTextSize(p.lbl);
+        dl->AddText(ImVec2(p.x + (p.w - ts.x) * 0.5f, p.y + (p.h - ts.y) * 0.5f),
+                    IM_COL32(255, 255, 255, 235), p.lbl);
+    }
+}
+#endif

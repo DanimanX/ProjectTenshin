@@ -87,6 +87,13 @@ bool recomp_input_host_key(RecompInputHostKey key);
    call; zero on the call that starts a drag. */
 bool recomp_input_host_mouse_drag(float *dx, float *dy);
 
+/* Injects virtual touch-controller state (Android on-screen DOA3 pad) into port 0. */
+void recomp_input_host_set_touch_state(
+    uint16_t buttons,
+    const uint8_t analog[RECOMP_INPUT_ANALOG_BUTTON_COUNT],
+    int16_t left_x,
+    int16_t left_y);
+
 #ifdef __cplusplus
 }
 #endif

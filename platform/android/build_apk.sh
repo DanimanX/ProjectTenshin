@@ -79,6 +79,30 @@ if [ ! -f "$IMGUI_SRC/imgui.cpp" ]; then
   IMGUI_SRC="$ROOT/extern/imgui"
 fi
 
+# Build static libshaderc_combined.a from Android NDK 27 so SDL_GPU Vulkan compiles
+# GLSL -> SPIR-V natively on every Android device (no missing libshaderc_shared.so).
+NDK_DIR="${ANDROID_NDK_HOME:-$SDK_DIR/ndk/27.0.12077973}"
+SHADERC_BUILD="$BDIR/shaderc-arm64"
+SHADERC_LIB="$SHADERC_BUILD/obj/local/arm64-v8a/libshaderc_combined.a"
+if [ ! -f "$SHADERC_LIB" ] && [ -x "$NDK_DIR/ndk-build" ] && [ -f "$NDK_DIR/sources/third_party/shaderc/Android.mk" ]; then
+  echo "[2b/4] Building static NDK shaderc (libshaderc_combined.a) for arm64-v8a..."
+  mkdir -p "$SHADERC_BUILD"
+  cat > "$SHADERC_BUILD/Application.mk" <<'EOF'
+APP_ABI := arm64-v8a
+APP_PLATFORM := android-26
+APP_STL := c++_shared
+APP_OPTIM := release
+EOF
+  JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+  "$NDK_DIR/ndk-build" -j"$JOBS" \
+    NDK_PROJECT_PATH="$SHADERC_BUILD" \
+    APP_BUILD_SCRIPT="$NDK_DIR/sources/third_party/shaderc/Android.mk" \
+    NDK_APPLICATION_MK="$SHADERC_BUILD/Application.mk" \
+    NDK_OUT="$SHADERC_BUILD/obj" \
+    NDK_LIBS_OUT="$SHADERC_BUILD/libs" \
+    libshaderc_combined
+fi
+
 # Copy launcher backdrop into APK assets (not tracked separately in git)
 mkdir -p "$HERE/app/src/main/assets"
 cp "$ROOT/tools/launcher-background.png" "$HERE/app/src/main/assets/launcher-background.png"
@@ -89,6 +113,9 @@ GRADLE_ARGS=(
   "-PtenshinSdl3Src=$SDL3_SRC"
   "-PtenshinImGuiSrc=$IMGUI_SRC"
 )
+if [ -f "$SHADERC_LIB" ]; then
+  GRADLE_ARGS+=("-PtenshinShadercLib=$SHADERC_LIB")
+fi
 
 # Optional local BYOD AOT lifting when TENSHIN_DISC is supplied
 if [ -n "${TENSHIN_DISC:-}" ]; then

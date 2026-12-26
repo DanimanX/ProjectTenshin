@@ -60,6 +60,19 @@ fi
 echo "[3/4] Building ProjectTenshin for Nintendo Switch (devkitA64 + Turbo Switch Vulkan)..."
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
+CMAKE_EXTRA=()
+if [ -n "${RECOMP_PROGRAM_DIR:-}" ] && [ -n "${RECOMP_PROGRAM_MANIFEST_SHA256:-}" ]; then
+  echo "  -> BYOD AOT mode enabled (RECOMP_PROGRAM_DIR=${RECOMP_PROGRAM_DIR})"
+  CMAKE_EXTRA+=(
+    "-DRECOMP_PROGRAM_DIR=$ROOT/${RECOMP_PROGRAM_DIR}"
+    "-DRECOMP_PROGRAM_MANIFEST_SHA256=${RECOMP_PROGRAM_MANIFEST_SHA256}"
+    "-DRECOMP_PROGRAM_EBP_EXPECTED=${RECOMP_PROGRAM_EBP_EXPECTED:-0}"
+    "-DRECOMP_DOA3_JP=${RECOMP_DOA3_JP:-OFF}"
+    "-DRECOMP_DOA3_EUR=${RECOMP_DOA3_EUR:-OFF}"
+    "-DRECOMP_NETPLAY_VERSION=switch-${VERSION}"
+  )
+fi
+
 cmake -S "$ROOT/recomp-runtime" -B "$B" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
   -DCMAKE_BUILD_TYPE=Release \
@@ -68,7 +81,8 @@ cmake -S "$ROOT/recomp-runtime" -B "$B" -G Ninja \
   -DRECOMP_TURBO_VULKAN_DIR="$TURBO_VK_DIR" \
   -DRECOMP_VULKAN_HEADERS_DIR="$VULKAN_HEADERS_DIR" \
   -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG" \
-  -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"
+  -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" \
+  "${CMAKE_EXTRA[@]}"
 
 cmake --build "$B" --target projecttenshin_switch -j"$JOBS"
 

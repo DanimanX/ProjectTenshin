@@ -534,7 +534,17 @@ if(WIN32)
     target_link_libraries(recomp_netplay PUBLIC ws2_32 bcrypt)
 endif()
 
-if(RECOMP_PROGRAM_DIR)
+option(RECOMP_X86_JIT
+    "Enable Unicorn x86-32 -> native TCG JIT engine when RECOMP_PROGRAM_DIR is not supplied" OFF)
+set(RECOMP_SHADERC_STATIC_LIB "" CACHE FILEPATH
+    "Optional static libshaderc_combined.a for platforms without system libshaderc (e.g. Android)")
+if(ANDROID AND NOT RECOMP_PROGRAM_DIR)
+    set(RECOMP_X86_JIT ON)
+endif()
+
+if(RECOMP_PROGRAM_DIR OR RECOMP_X86_JIT)
+    set(_recomp_program_sources)
+    if(RECOMP_PROGRAM_DIR)
     get_filename_component(_recomp_program_dir
         "${RECOMP_PROGRAM_DIR}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
     file(GLOB _recomp_program_names LIST_DIRECTORIES false
@@ -695,18 +705,99 @@ if(RECOMP_PROGRAM_DIR)
     endforeach()
     message(STATUS
         "Generated ${_missing_count} fail-loud stubs for absent snapshot bodies")
+    else()
+    # ROM-free Unicorn x86-32 -> native TCG JIT mode: zero copyrighted game code
+    # is compiled into the binary; the user's legal default.xbe is JIT-compiled
+    # at runtime on top of the full native Vulkan/SDL3/kernel runtime.
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
+    include(FetchContent)
+    set(UNICORN_ARCH "x86" CACHE STRING "" FORCE)
+    set(UNICORN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(UNICORN_INSTALL OFF CACHE BOOL "" FORCE)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(_saved_c_ext "${CMAKE_C_EXTENSIONS}")
+    set(CMAKE_C_EXTENSIONS ON)
+    FetchContent_Declare(unicorn
+        URL https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.3.tar.gz
+        URL_HASH SHA256=5572eecd903fff0e66694310ca438531243b18782ce331a4262eeb6f6ad675bc)
+    FetchContent_MakeAvailable(unicorn)
+    set(CMAKE_C_EXTENSIONS "${_saved_c_ext}")
+
+    set(_recomp_program_definitions)
+    foreach(_adapter_source program_adapters.c ${RECOMP_PROGRAM_FORWARDS})
+        file(READ "${CMAKE_CURRENT_SOURCE_DIR}/${_adapter_source}" _adapter_text)
+        string(REGEX MATCHALL
+            "void[ \t\r\n]+sub_[0-9A-Fa-f]+[ \t\r\n]*\\([ \t\r\n]*void[ \t\r\n]*\\)"
+            _adapter_matches "${_adapter_text}")
+        foreach(_match IN LISTS _adapter_matches)
+            string(REGEX MATCH "sub_[0-9A-Fa-f]+" _name "${_match}")
+            list(APPEND _recomp_program_definitions "${_name}")
+        endforeach()
+    endforeach()
+    list(REMOVE_DUPLICATES _recomp_program_definitions)
+
+    set(_recomp_program_references)
+    set(_recomp_gen_references)
+    file(GLOB _recomp_hand_sources
+        "${CMAKE_CURRENT_SOURCE_DIR}/*.c" "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
+    list(FILTER _recomp_hand_sources EXCLUDE REGEX "_test\\.(c|cpp)$|runtime_public_fixture\\.c$")
+    foreach(_source IN LISTS _recomp_hand_sources)
+        file(READ "${_source}" _source_text)
+        string(REGEX MATCHALL "sub_[0-9A-Fa-f]+_gen[ \t\r\n]*\\("
+            _gen_refs "${_source_text}")
+        foreach(_ref IN LISTS _gen_refs)
+            string(REGEX MATCH "sub_[0-9A-Fa-f]+_gen" _name "${_ref}")
+            list(APPEND _recomp_gen_references "${_name}")
+        endforeach()
+        string(REGEX MATCHALL "sub_[0-9A-Fa-f]+[ \t\r\n]*\\("
+            _references "${_source_text}")
+        foreach(_reference IN LISTS _references)
+            string(REGEX MATCH "sub_[0-9A-Fa-f]+" _name "${_reference}")
+            list(APPEND _recomp_program_references "${_name}")
+        endforeach()
+    endforeach()
+    list(REMOVE_DUPLICATES _recomp_program_references)
+    list(REMOVE_DUPLICATES _recomp_gen_references)
+
+    set(_missing_source "${CMAKE_CURRENT_BINARY_DIR}/recomp_jit_trampolines.c")
+    file(WRITE "${_missing_source}"
+        "#include <stdint.h>\n"
+        "#include \"x86_jit_engine.h\"\n")
+    set(_tramp_count 0)
+    foreach(_name IN LISTS _recomp_program_references)
+        list(FIND _recomp_program_definitions "${_name}" _defined_index)
+        if(_defined_index EQUAL -1)
+            string(SUBSTRING "${_name}" 4 8 _address)
+            file(APPEND "${_missing_source}"
+                "void ${_name}(void) { recomp_jit_call(0x${_address}u); }\n")
+            math(EXPR _tramp_count "${_tramp_count} + 1")
+        endif()
+    endforeach()
+    foreach(_name IN LISTS _recomp_gen_references)
+        string(SUBSTRING "${_name}" 4 8 _address)
+        file(APPEND "${_missing_source}"
+            "void ${_name}(void) { recomp_jit_call_unwrapped(0x${_address}u); }\n")
+        math(EXPR _tramp_count "${_tramp_count} + 1")
+    endforeach()
+    list(APPEND _recomp_program_sources x86_jit_engine.cpp)
+    message(STATUS "Generated ${_tramp_count} x86-32 JIT trampolines (ROM-free mode)")
+    endif()
 
     # The netplay host forwards its UDP port through the router with UPnP.
-    set(UPNPC_BUILD_SHARED OFF CACHE INTERNAL "")
-    set(UPNPC_BUILD_TESTS OFF CACHE INTERNAL "")
-    set(UPNPC_BUILD_SAMPLE OFF CACHE INTERNAL "")
-    set(UPNPC_NO_INSTALL ON CACHE INTERNAL "")
-    include(FetchContent)
-    FetchContent_Declare(miniupnpc
-        URL https://github.com/miniupnp/miniupnp/archive/refs/tags/miniupnpc_2_3_3.tar.gz
-        URL_HASH SHA256=8cf2c833b3e76fc4893ff29c2a376e3394962449e5970e373c0a91421724d222
-        SOURCE_SUBDIR miniupnpc)
-    FetchContent_MakeAvailable(miniupnpc)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+        set(UPNPC_BUILD_SHARED OFF CACHE INTERNAL "")
+        set(UPNPC_BUILD_TESTS OFF CACHE INTERNAL "")
+        set(UPNPC_BUILD_SAMPLE OFF CACHE INTERNAL "")
+        set(UPNPC_NO_INSTALL ON CACHE INTERNAL "")
+        include(FetchContent)
+        FetchContent_Declare(miniupnpc
+            URL https://github.com/miniupnp/miniupnp/archive/refs/tags/miniupnpc_2_3_3.tar.gz
+            URL_HASH SHA256=8cf2c833b3e76fc4893ff29c2a376e3394962449e5970e373c0a91421724d222
+            SOURCE_SUBDIR miniupnpc)
+        FetchContent_MakeAvailable(miniupnpc)
+    endif()
 
     # Everything but the presenter and its overlay. Windows links these objects
     # into both runners, so the generated program compiles once.
@@ -750,7 +841,7 @@ if(RECOMP_PROGRAM_DIR)
         d3d_frame_adapter.c
         d3d_miniport_adapter.c
         d3d_vblank.cpp
-        overlay_imgui_panel.cpp
+        $<$<NOT:$<STREQUAL:${CMAKE_SYSTEM_NAME},NintendoSwitch>>:overlay_imgui_panel.cpp>
         d3d_presenter_capture.cpp
         d3d_vertex_program.cpp
         d3d_render_state_model.c
@@ -770,7 +861,7 @@ if(RECOMP_PROGRAM_DIR)
         cri_adxm_adapter.c
         $<$<PLATFORM_ID:Windows>:audio_output_xaudio2.cpp>
         $<$<PLATFORM_ID:Windows>:audio_capture_xapo.cpp>
-        $<$<NOT:$<PLATFORM_ID:Windows>>:audio_output_sdl.cpp>
+        $<$<AND:$<NOT:$<PLATFORM_ID:Windows>>,$<NOT:$<STREQUAL:${CMAKE_SYSTEM_NAME},NintendoSwitch>>>:audio_output_sdl.cpp>
         custom_music.cpp
         soundtrack_adapter.c
         movie_color_model.c
@@ -784,7 +875,7 @@ if(RECOMP_PROGRAM_DIR)
         directory_model.c
         input_model.c
         input_adapter.c
-        input_host_win32.c
+        $<$<NOT:$<STREQUAL:${CMAKE_SYSTEM_NAME},NintendoSwitch>>:input_host_win32.c>
         input_pulse_source.c
         symbolic_link_model.c
         kernel_ordinals.c
@@ -810,7 +901,7 @@ if(RECOMP_PROGRAM_DIR)
         guest_snapshot.c
         synctest.c
         synctest_modules.c
-        netplay_upnp.c
+        $<$<NOT:$<STREQUAL:${CMAKE_SYSTEM_NAME},NintendoSwitch>>:netplay_upnp.c>
         netplay_session.cpp
         game_state.c
         game_storage.cpp
@@ -818,7 +909,7 @@ if(RECOMP_PROGRAM_DIR)
         netplay_menu_room.cpp
         netplay_menu_find.cpp
         overlay.c
-        perf_overlay.c
+        $<$<NOT:$<STREQUAL:${CMAKE_SYSTEM_NAME},NintendoSwitch>>:perf_overlay.c>
         input_keyboard_win32.c
         "${_missing_source}"
         ${_recomp_program_sources}
@@ -829,12 +920,19 @@ if(RECOMP_PROGRAM_DIR)
         # Every host computes RCPSS and RSQRTSS alike, as netplay compares
         # guest state across machines (recomp_types.h).
         RECOMP_PORTABLE_MATH
+        $<$<BOOL:${RECOMP_X86_JIT}>:RECOMP_X86_JIT>
         $<$<BOOL:${RECOMP_DOA3_JP}>:RECOMP_DOA3_JP_BINDINGS>
         $<$<BOOL:${RECOMP_DOA3_EUR}>:RECOMP_DOA3_EUR_BINDINGS>)
     target_include_directories(recomp_program_objects PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../xbe")
-    target_link_libraries(recomp_program_objects PUBLIC recomp_imgui recomp_netplay libminiupnpc-static)
+    target_link_libraries(recomp_program_objects PUBLIC recomp_netplay)
+    if(NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+        target_link_libraries(recomp_program_objects PUBLIC recomp_imgui libminiupnpc-static)
+    endif()
+    if(RECOMP_X86_JIT AND NOT RECOMP_PROGRAM_DIR)
+        target_link_libraries(recomp_program_objects PUBLIC unicorn)
+    endif()
     # The runners link SDL3 and copy its DLL; object libraries take no POST_BUILD.
     if(TARGET SDL3::SDL3-shared)
         target_link_libraries(recomp_program_objects PRIVATE SDL3::SDL3-shared)
@@ -945,8 +1043,10 @@ if(ANDROID)
     target_link_libraries(recomp_android_vulkan PUBLIC recomp_imgui)
     recomp_use_sdl3(recomp_android_vulkan)
 
-    if(RECOMP_PROGRAM_DIR)
-        # Local BYOD AOT Android APK: embeds the user's lifted DOA3 program inside libmain.so.
+    if(RECOMP_PROGRAM_DIR OR RECOMP_X86_JIT)
+        # Android APK: either BYOD AOT (RECOMP_PROGRAM_DIR) or ROM-free Unicorn x86-32 -> AArch64 TCG JIT.
+        # Both share the exact same native Vulkan presenter, statically linked NDK shaderc,
+        # SDL3 audio, Xbox kernel, and live DOA3 ImGui touch pad overlay.
         set_property(SOURCE runner.cpp APPEND PROPERTY COMPILE_DEFINITIONS RECOMP_RUNNER_EMBEDDED)
         add_library(tenshin_android SHARED
             ../platform/android/tenshin_android_main.cpp
@@ -954,12 +1054,18 @@ if(ANDROID)
             d3d_presenter_sdl_gpu.cpp
             overlay_sdl_gpu.cpp)
         target_compile_definitions(tenshin_android PRIVATE
-            TENSHIN_ANDROID_HAS_AOT=1
+            TENSHIN_ANDROID_HAS_RUNNER=1
+            RECOMP_ANDROID_TOUCH_OVERLAY=1
+            $<$<BOOL:${RECOMP_PROGRAM_DIR}>:TENSHIN_ANDROID_HAS_AOT=1>
+            $<$<BOOL:${RECOMP_X86_JIT}>:TENSHIN_ANDROID_HAS_JIT=1>
             TENSHIN_VERSION="${RECOMP_APP_VERSION}")
+        if(RECOMP_SHADERC_STATIC_LIB AND EXISTS "${RECOMP_SHADERC_STATIC_LIB}")
+            target_compile_definitions(tenshin_android PRIVATE RECOMP_SHADERC_STATIC=1)
+            target_link_libraries(tenshin_android PRIVATE "${RECOMP_SHADERC_STATIC_LIB}")
+        endif()
         target_link_libraries(tenshin_android PRIVATE recomp_program_objects log android)
     else()
-        # ROM-free CI / release Android APK: interactive SDL3 Vulkan app, Adreno/Turnip
-        # hardware probe, touch pad test, SAF disc importer, and embedded AArch64 runtime self-tests.
+        # Launcher-only Android APK fallback.
         add_library(tenshin_android SHARED
             ../platform/android/tenshin_android_main.cpp
             ../platform/android/touch_pad.cpp
@@ -983,22 +1089,35 @@ if(ANDROID)
     recomp_use_sdl3(tenshin_android)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
     enable_language(ASM)
-    add_executable(projecttenshin_switch
-        ../platform/switch/tenshin_switch_main.cpp
-        ${_recomp_runtime_test_sources}
-        win32_compat.c
-        ${RECOMP_FIBER_ASM})
+    if(RECOMP_PROGRAM_DIR)
+        # BYOD AOT Nintendo Switch NRO: embeds the user's lifted DOA3 C program
+        # with Turbo Switch Vulkan (Mesa 26.2.3 NVK) + switch-sdl2 audio + libnx input.
+        set_property(SOURCE runner.cpp APPEND PROPERTY COMPILE_DEFINITIONS RECOMP_RUNNER_EMBEDDED)
+        add_executable(projecttenshin_switch
+            ../platform/switch/tenshin_switch_main.cpp
+            ../platform/switch/switch_runtime_bridge.cpp)
+        target_compile_definitions(projecttenshin_switch PRIVATE
+            TENSHIN_SWITCH_HAS_AOT=1
+            TENSHIN_VERSION="${RECOMP_APP_VERSION}")
+        target_link_libraries(projecttenshin_switch PRIVATE recomp_program_objects)
+    else()
+        add_executable(projecttenshin_switch
+            ../platform/switch/tenshin_switch_main.cpp
+            ${_recomp_runtime_test_sources}
+            win32_compat.c
+            ${RECOMP_FIBER_ASM})
+        target_compile_definitions(projecttenshin_switch PRIVATE
+            RECOMP_RUNTIME_TEST_EMBEDDED
+            RECOMP_D3D_FRAME_ENABLED
+            RECOMP_DSOUND_TEST_CLOCK
+            RECOMP_DOAXBV_BINDINGS
+            RECOMP_PUBLIC_LEAF_FIXTURE
+            TENSHIN_VERSION="${RECOMP_APP_VERSION}")
+    endif()
     target_include_directories(projecttenshin_switch PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../platform/linux"
         "${CMAKE_CURRENT_SOURCE_DIR}/../platform/switch")
-    target_compile_definitions(projecttenshin_switch PRIVATE
-        RECOMP_RUNTIME_TEST_EMBEDDED
-        RECOMP_D3D_FRAME_ENABLED
-        RECOMP_DSOUND_TEST_CLOCK
-        RECOMP_DOAXBV_BINDINGS
-        RECOMP_PUBLIC_LEAF_FIXTURE
-        TENSHIN_VERSION="${RECOMP_APP_VERSION}")
     if(RECOMP_SWITCH_VULKAN)
         if(NOT RECOMP_TURBO_VULKAN_DIR OR NOT EXISTS "${RECOMP_TURBO_VULKAN_DIR}/lib/libvulkan.a")
             message(FATAL_ERROR "RECOMP_SWITCH_VULKAN=ON requires RECOMP_TURBO_VULKAN_DIR containing lib/libvulkan.a")

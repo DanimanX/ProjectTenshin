@@ -47,15 +47,48 @@ jobs:
           if [ "$REF_TYPE" = "tag" ]; then
             VER="${REF_NAME#v}"
           else
-            VER="1.2.0"
+            VER="1.3.0"
           fi
           export TENSHIN_VERSION="$VER"
-          chmod +x platform/android/build_apk.sh platform/android/gradlew
+          chmod +x platform/android/build_apk.sh platform/android/gradlew tools/build-android-game.sh
           platform/android/build_apk.sh
           APK="dist/ProjectTenshin-${VER}-android-arm64.apk"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$APK"
           (cd dist && sha256sum "$(basename "$APK")" > "$(basename "$APK").sha256")
           ls -lh dist/
+
+      - name: Verify Android BYOD AOT pipeline (ROM-free synthetic stub)
+        run: |
+          python3 - <<'PYEOF'
+          import hashlib, os, subprocess
+          from pathlib import Path
+          stub = Path("/tmp/tenshin-aot-stub")
+          stub.mkdir(parents=True, exist_ok=True)
+          (stub / "recomp_funcs.h").write_text("#ifndef RECOMP_FUNCS_H\n#define RECOMP_FUNCS_H\nvoid sub_00010000(void);\n#endif\n")
+          (stub / "recomp_0000.c").write_text('#include "recomp_funcs.h"\nvoid sub_00010000(void) {}\n')
+          (stub / "recomp_dispatch.c").write_text('#include "runtime.h"\nRecompFunction recomp_lookup(uint32_t a) { (void)a; return NULL; }\n')
+          members = [stub / "recomp_0000.c", stub / "recomp_dispatch.c", stub / "recomp_funcs.h"]
+          manifest = "".join(f"{p.name}\t{p.stat().st_size}\t{hashlib.sha256(p.read_bytes()).hexdigest()}\n" for p in members)
+          mhash = hashlib.sha256(manifest.encode()).hexdigest()
+          ndk = Path(os.environ["ANDROID_HOME"]) / "ndk" / "27.0.12077973"
+          cmake = Path(os.environ["ANDROID_HOME"]) / "cmake" / "3.22.1" / "bin" / "cmake"
+          ninja = Path(os.environ["ANDROID_HOME"]) / "cmake" / "3.22.1" / "bin" / "ninja"
+          shaderc = Path("build-android/shaderc-arm64/obj/local/arm64-v8a/libshaderc_combined.a").resolve()
+          args = [
+              str(cmake), "-S", "recomp-runtime", "-B", "/tmp/build-android-aot-check", "-G", "Ninja",
+              f"-DCMAKE_MAKE_PROGRAM={ninja}",
+              f"-DCMAKE_TOOLCHAIN_FILE={ndk}/build/cmake/android.toolchain.cmake",
+              "-DANDROID_ABI=arm64-v8a", "-DANDROID_PLATFORM=android-26", "-DANDROID_STL=c++_shared",
+              "-DCMAKE_BUILD_TYPE=Release", "-DRECOMP_APP_VERSION=1.3.0",
+              f"-DRECOMP_SDL3_SRC={Path('build-android/SDL3-3.4.12').resolve()}",
+              f"-DFETCHCONTENT_SOURCE_DIR_IMGUI={Path('extern/imgui').resolve()}",
+              f"-DRECOMP_SHADERC_STATIC_LIB={shaderc}",
+              f"-DRECOMP_PROGRAM_DIR={stub}", f"-DRECOMP_PROGRAM_MANIFEST_SHA256={mhash}",
+              "-DRECOMP_PROGRAM_EBP_EXPECTED=0", "-DRECOMP_NETPLAY_VERSION=ci-aot-check",
+          ]
+          subprocess.check_call(args)
+          subprocess.check_call([str(cmake), "--build", "/tmp/build-android-aot-check", "--target", "tenshin_android", "-j", str(os.cpu_count() or 4)])
+          PYEOF
 
       - name: Upload Android ARM64 APK artifact
         uses: actions/upload-artifact@v4

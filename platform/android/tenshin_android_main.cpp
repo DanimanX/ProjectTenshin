@@ -35,7 +35,8 @@
 #include <string>
 #include <vector>
 
-#ifdef TENSHIN_ANDROID_HAS_AOT
+#if defined(TENSHIN_ANDROID_HAS_RUNNER) || defined(TENSHIN_ANDROID_HAS_AOT)
+#define TENSHIN_ANDROID_BOOT_GAME 1
 extern "C" int recomp_runner_main(int argc, char **argv);
 #else
 extern "C" int recomp_runtime_test_entry(int argc, char **argv);
@@ -104,8 +105,8 @@ std::string getCacheRoot() {
     return "./cache";
 }
 
-#ifdef TENSHIN_ANDROID_HAS_AOT
-// Only used BEFORE SDL_CreateWindow in local BYOD AOT builds.
+#ifdef TENSHIN_ANDROID_BOOT_GAME
+// Invoked BEFORE SDL_CreateWindow so Android SAF picker never disrupts the Vulkan surface.
 std::string callPickDiscFolderBlockingJni() {
 #ifdef __ANDROID__
     JNIEnv *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
@@ -282,7 +283,7 @@ void applyRuntimeEnv(const AndroidSettings &s, const std::string &spirv_dir, con
     setenv("PROJECTTENSHIN_PIN_PERF", s.pin_perf ? "1" : "0", 1);
 }
 
-#ifndef TENSHIN_ANDROID_HAS_AOT
+#ifndef TENSHIN_ANDROID_BOOT_GAME
 
 struct VulkanProbeReport {
     bool gpu_ok = false;
@@ -412,9 +413,9 @@ int main(int argc, char **argv) {
     AndroidSettings settings = loadSettings(settings_path);
     applyRuntimeEnv(settings, spirv_dir, tmp_dir);
 
-#ifdef TENSHIN_ANDROID_HAS_AOT
-    // Local BYOD AOT APK: ensure the user's legal DOA3 disc is imported BEFORE creating
-    // the Vulkan window, then boot Dead or Alive 3++.
+#ifdef TENSHIN_ANDROID_BOOT_GAME
+    // Ensure the user's legal DOA3 disc folder is imported BEFORE creating the
+    // Vulkan swapchain, then boot Dead or Alive 3++ (AOT or Unicorn x86-32 TCG JIT).
     std::string xbe = findImportedXbe(disc_dir);
     if (xbe.empty()) {
         std::string picked = callPickDiscFolderBlockingJni();
@@ -427,7 +428,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     projecttenshin::host::pin_guest_thread_performance_cluster();
-    std::vector<std::string> owned = {"doa3_android", xbe};
+    std::vector<std::string> owned = {"doa3_android", "--xbe", xbe};
     std::vector<char *> cargv;
     for (auto &a : owned) cargv.push_back(a.data());
     cargv.push_back(nullptr);

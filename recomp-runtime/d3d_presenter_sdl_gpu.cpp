@@ -600,11 +600,25 @@ uint32_t virtualKey(SDL_Scancode code)
     }
 }
 
+#if defined(__ANDROID__) && defined(RECOMP_ANDROID_TOUCH_OVERLAY)
+extern "C" void recomp_android_touch_handle_event(const SDL_Event *event, int width, int height);
+#endif
+
 void pumpEvents(RecompD3dPresenter *presenter)
 {
     SDL_PumpEvents();
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
+#if defined(__ANDROID__) && defined(RECOMP_ANDROID_TOUCH_OVERLAY)
+        if (event.type == SDL_EVENT_FINGER_DOWN ||
+            event.type == SDL_EVENT_FINGER_MOTION ||
+            event.type == SDL_EVENT_FINGER_UP ||
+            event.type == SDL_EVENT_FINGER_CANCELED) {
+            int w = 0, h = 0;
+            if (presenter->window) SDL_GetWindowSizeInPixels(presenter->window, &w, &h);
+            recomp_android_touch_handle_event(&event, w, h);
+        }
+#endif
         // F11 and Alt+Enter switch fullscreen and never reach the game.
         if (event.type == SDL_EVENT_KEY_DOWN && (event.key.key == SDLK_F11 ||
                 ((event.key.mod & SDL_KMOD_ALT) != 0 && (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER)))) {
@@ -2174,7 +2188,31 @@ static ShadercResultBytesFn s_shaderc_bytes = nullptr;
 static ShadercResultLengthFn s_shaderc_length = nullptr;
 static ShadercResultReleaseFn s_shaderc_res_release = nullptr;
 
+#ifdef RECOMP_SHADERC_STATIC
+extern "C" {
+void *shaderc_compiler_initialize(void);
+void *shaderc_compile_options_initialize(void);
+void *shaderc_compile_into_spv(void *, const char *, size_t, int, const char *, const char *, void *);
+int shaderc_result_get_compilation_status(void *);
+const char *shaderc_result_get_error_message(void *);
+const char *shaderc_result_get_bytes(void *);
+size_t shaderc_result_get_length(void *);
+void shaderc_result_release(void *);
+}
+#endif
+
 static bool loadShadercSymbols() {
+#ifdef RECOMP_SHADERC_STATIC
+    s_shaderc_init = shaderc_compiler_initialize;
+    s_shaderc_opt_init = shaderc_compile_options_initialize;
+    s_shaderc_compile = shaderc_compile_into_spv;
+    s_shaderc_status = shaderc_result_get_compilation_status;
+    s_shaderc_error = shaderc_result_get_error_message;
+    s_shaderc_bytes = shaderc_result_get_bytes;
+    s_shaderc_length = shaderc_result_get_length;
+    s_shaderc_res_release = shaderc_result_release;
+    return true;
+#else
 #ifdef _WIN32
     SDL_SharedObject *h = SDL_LoadObject("shaderc.dll");
 #elif defined(__ANDROID__)
@@ -2199,6 +2237,7 @@ static bool loadShadercSymbols() {
     s_shaderc_error = (ShadercResultErrorFn)SDL_LoadFunction(h, "shaderc_result_get_error_message");
     s_shaderc_bytes = (ShadercResultBytesFn)SDL_LoadFunction(h, "shaderc_result_get_bytes");
     s_shaderc_length = (ShadercResultLengthFn)SDL_LoadFunction(h, "shaderc_result_get_length");
+    s_shaderc_res_release = (ShadercResultReleaseFn)SDL_LoadFunction(h, "shaderc_result_get_length");
     s_shaderc_res_release = (ShadercResultReleaseFn)SDL_LoadFunction(h, "shaderc_result_release");
     if (!s_shaderc_init || !s_shaderc_compile || !s_shaderc_status || !s_shaderc_bytes ||
         !s_shaderc_length || !s_shaderc_res_release) {
@@ -2206,6 +2245,7 @@ static bool loadShadercSymbols() {
         return false;
     }
     return true;
+#endif
 }
 
 // The boot-shader thread and the render thread both compile; load shaderc once.

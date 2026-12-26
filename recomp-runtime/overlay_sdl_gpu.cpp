@@ -56,12 +56,23 @@ void restyle(Uint32 height)
 
 }  // namespace
 
+#if defined(__ANDROID__) && defined(RECOMP_ANDROID_TOUCH_OVERLAY)
+extern "C" void recomp_android_touch_draw_imgui(float width, float height);
+extern "C" bool recomp_android_touch_visible(void);
+#endif
+
 void recomp_overlay_sdl_gpu_draw(SDL_GPUDevice *device, SDL_Window *window,
     SDL_GPUCommandBuffer *command_buffer, SDL_GPUTexture *target,
     Uint32 width, Uint32 height, const RecompOverlayText *text)
 {
+    const bool has_text = !recomp_overlay_empty(text);
+#if defined(__ANDROID__) && defined(RECOMP_ANDROID_TOUCH_OVERLAY)
+    const bool has_touch = recomp_android_touch_visible();
+#else
+    const bool has_touch = false;
+#endif
     if (device == nullptr || window == nullptr || command_buffer == nullptr || target == nullptr ||
-        width == 0u || height == 0u || recomp_overlay_empty(text)) {
+        width == 0u || height == 0u || (!has_text && !has_touch)) {
         return;
     }
     if (!start(device, window, height)) return;
@@ -75,7 +86,14 @@ void recomp_overlay_sdl_gpu_draw(SDL_GPUDevice *device, SDL_Window *window,
 
     ImGui_ImplSDLGPU3_NewFrame();
     ImGui::NewFrame();
-    recomp_overlay_imgui_build(*text, io.DisplaySize.x, io.DisplaySize.y);
+    if (has_text) {
+        recomp_overlay_imgui_build(*text, io.DisplaySize.x, io.DisplaySize.y);
+    }
+#if defined(__ANDROID__) && defined(RECOMP_ANDROID_TOUCH_OVERLAY)
+    if (has_touch) {
+        recomp_android_touch_draw_imgui(io.DisplaySize.x, io.DisplaySize.y);
+    }
+#endif
     ImGui::Render();
     ImDrawData *draw_data = ImGui::GetDrawData();
     if (draw_data == nullptr || draw_data->CmdListsCount == 0) return;

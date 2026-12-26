@@ -9,9 +9,11 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT="${1:-dist}"
 ENV_ARGS=()
-if [ -n "${TENSHIN_VERSION:-}" ]; then
-  ENV_ARGS+=(-e "TENSHIN_VERSION=$TENSHIN_VERSION")
-fi
+for var in TENSHIN_VERSION RECOMP_PROGRAM_DIR RECOMP_PROGRAM_MANIFEST_SHA256 RECOMP_PROGRAM_EBP_EXPECTED RECOMP_DOA3_JP RECOMP_DOA3_EUR; do
+  if [ -n "${!var:-}" ]; then
+    ENV_ARGS+=(-e "${var}=${!var}")
+  fi
+done
 docker run --rm --user "$(id -u):$(id -g)" \
   -v "$REPO:/w" -w /w \
   "${ENV_ARGS[@]}" \

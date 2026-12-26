@@ -26,6 +26,32 @@ enum {
 };
 
 static SDL_Gamepad *pads[RECOMP_INPUT_PORT_COUNT];
+static RecompInputGamepad touch_pad_state;
+static bool touch_pad_active;
+
+void recomp_input_host_set_touch_state(
+    uint16_t buttons,
+    const uint8_t analog[RECOMP_INPUT_ANALOG_BUTTON_COUNT],
+    int16_t left_x,
+    int16_t left_y)
+{
+    memset(&touch_pad_state, 0, sizeof touch_pad_state);
+    touch_pad_state.buttons = buttons;
+    if (analog != NULL) {
+        memcpy(touch_pad_state.analog_buttons, analog, RECOMP_INPUT_ANALOG_BUTTON_COUNT);
+    }
+    touch_pad_state.left_x = left_x;
+    touch_pad_state.left_y = left_y;
+    touch_pad_active = buttons != 0u || left_x != 0 || left_y != 0;
+    if (!touch_pad_active && analog != NULL) {
+        for (unsigned i = 0; i < RECOMP_INPUT_ANALOG_BUTTON_COUNT; ++i) {
+            if (analog[i] != 0u) {
+                touch_pad_active = true;
+                break;
+            }
+        }
+    }
+}
 
 #ifdef _WIN32
 #define KEY(virtual_key, scancode) (virtual_key)
@@ -493,6 +519,16 @@ static bool sample(uint32_t port, RecompInputGamepad *gamepad, uint16_t *stick_c
     if (port != 0u && host == NULL) return false;
     /* Keys first, so the keyboard's Tab (L3) and menu buttons reach the combo hook. */
     const bool keys = port == 0u && merge_keyboard(gamepad);
+    if (port == 0u && touch_pad_active) {
+        gamepad->buttons |= touch_pad_state.buttons;
+        for (unsigned i = 0; i < RECOMP_INPUT_ANALOG_BUTTON_COUNT; ++i) {
+            if (touch_pad_state.analog_buttons[i] > gamepad->analog_buttons[i]) {
+                gamepad->analog_buttons[i] = touch_pad_state.analog_buttons[i];
+            }
+        }
+        if (touch_pad_state.left_x != 0) gamepad->left_x = touch_pad_state.left_x;
+        if (touch_pad_state.left_y != 0) gamepad->left_y = touch_pad_state.left_y;
+    }
     *stick_clicks = gamepad->buttons & (XBOX_LEFT_THUMB | XBOX_RIGHT_THUMB);
     if (combo_hook != NULL) withhold_for_combo(port, gamepad);
     if (port == 0u) trace_sample(gamepad, host, keys);
