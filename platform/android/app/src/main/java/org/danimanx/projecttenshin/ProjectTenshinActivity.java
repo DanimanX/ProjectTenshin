@@ -20,13 +20,22 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.libsdl.app.SDLActivity;
 
 public class ProjectTenshinActivity extends SDLActivity {
     private static final int REQ_PICK_DISC_TREE = 5001;
 
+    // Async SAF picker states polled from C++ without blocking SDLThread
+    private static final int PICK_IDLE = 0;
+    private static final int PICK_BUSY = 1;
+    private static final int PICK_DONE = 2;
+    private static final int PICK_CANCELLED = 3;
+
+    private final AtomicInteger pickState = new AtomicInteger(PICK_IDLE);
     private volatile CountDownLatch discLatch;
     private volatile String discResult = "";
+    private volatile String discMessage = "";
 
     private static class DocItem {
         final String relPath;
@@ -81,10 +90,43 @@ public class ProjectTenshinActivity extends SDLActivity {
         );
     }
 
-    // Called via JNI from C++ SDLThread to import the user's extracted DOA3 disc folder
-    // (containing default.xbe and game data) into the app's private external disc/ directory.
+    // Non-blocking SAF folder picker for use while the SDL3 window/renderer is active.
+    // SDLThread MUST NOT block during startActivityForResult so Android onPause/onResume
+    // and EGL surface teardown/recreation run cleanly without causing a black screen.
+    public void startPickDiscFolder() {
+        if (!pickState.compareAndSet(PICK_IDLE, PICK_BUSY)) {
+            return;
+        }
+        discResult = "";
+        discMessage = "Selecting DOA3 disc folder...";
+        discLatch = null;
+        runOnUiThread(() -> showDiscPrompt(
+            "Dead or Alive 3 Disc Folder",
+            "ProjectTenshin does not include game files.\n\n"
+            + "Select the extracted Dead or Alive 3 Xbox disc folder (containing default.xbe "
+            + "and .afs files) to import it into ProjectTenshin's private storage."
+        ));
+    }
+
+    public int getPickDiscState() {
+        return pickState.get();
+    }
+
+    public String consumePickDiscResult() {
+        String res = discResult != null ? discResult : "";
+        pickState.set(PICK_IDLE);
+        return res;
+    }
+
+    public String getPickDiscMessage() {
+        return discMessage != null ? discMessage : "";
+    }
+
+    // Blocking variant used ONLY before SDL_CreateWindow in local BYOD AOT builds.
     public String pickAndCopyDiscFolder() {
         discResult = "";
+        discMessage = "";
+        pickState.set(PICK_BUSY);
         discLatch = new CountDownLatch(1);
         runOnUiThread(() -> showDiscPrompt(
             "Dead or Alive 3 Disc Folder",
@@ -97,6 +139,7 @@ public class ProjectTenshinActivity extends SDLActivity {
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         }
+        pickState.set(PICK_IDLE);
         return discResult != null ? discResult : "";
     }
 
@@ -106,7 +149,7 @@ public class ProjectTenshinActivity extends SDLActivity {
             .setMessage(message)
             .setCancelable(false)
             .setPositiveButton("Choose Folder", (d, w) -> launchFolderPicker())
-            .setNegativeButton("Cancel", (d, w) -> finishDiscPick(""))
+            .setNegativeButton("Cancel", (d, w) -> finishDiscPick("", "Import cancelled.", false))
             .show();
     }
 
@@ -116,14 +159,14 @@ public class ProjectTenshinActivity extends SDLActivity {
             intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivityForResult(intent, REQ_PICK_DISC_TREE);
         } catch (Exception e) {
-            showDiscPrompt("Folder Picker Unavailable",
-                "Could not open Android folder picker: " + e.getMessage()
-                + "\n\nCopy your extracted DOA3 disc into:\n" + getDiscDir().getAbsolutePath());
+            finishDiscPick("", "Folder picker unavailable: " + e.getMessage(), false);
         }
     }
 
-    private void finishDiscPick(String path) {
+    private void finishDiscPick(String path, String message, boolean success) {
         discResult = path != null ? path : "";
+        discMessage = message != null ? message : "";
+        pickState.set(success ? PICK_DONE : PICK_CANCELLED);
         CountDownLatch latch = discLatch;
         if (latch != null) latch.countDown();
     }
@@ -140,7 +183,7 @@ public class ProjectTenshinActivity extends SDLActivity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode == REQ_PICK_DISC_TREE) {
             if (resultCode != RESULT_OK || data == null || data.getData() == null) {
-                finishDiscPick("");
+                finishDiscPick("", "No folder selected.", false);
                 return;
             }
             Uri treeUri = data.getData();
@@ -186,10 +229,19 @@ public class ProjectTenshinActivity extends SDLActivity {
         }
     }
 
-    private static boolean hasDoa3Entry(List<DocItem> items) {
+    private static boolean hasDefaultXbe(List<DocItem> items) {
         for (DocItem it : items) {
             String lo = it.relPath.toLowerCase(Locale.US);
-            if (lo.equals("default.xbe") || lo.endsWith("/default.xbe") || lo.endsWith(".iso")) {
+            if (lo.equals("default.xbe") || lo.endsWith("/default.xbe")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasIsoFile(List<DocItem> items) {
+        for (DocItem it : items) {
+            if (it.relPath.toLowerCase(Locale.US).endsWith(".iso")) {
                 return true;
             }
         }
@@ -225,12 +277,27 @@ public class ProjectTenshinActivity extends SDLActivity {
                 String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
                 List<DocItem> files = new ArrayList<>();
                 collectTreeFiles(treeUri, rootDocId, "", 0, files);
-                if (!hasDoa3Entry(files)) {
+
+                if (!hasDefaultXbe(files)) {
+                    final boolean foundIso = hasIsoFile(files);
                     runOnUiThread(() -> {
                         progressDlg.dismiss();
-                        showDiscPrompt("DOA3 Disc Not Found",
-                            "No default.xbe or .iso file was found in the selected folder.\n\n"
-                            + "Please select your extracted Dead or Alive 3 disc folder.");
+                        applyImmersiveMode();
+                        String msg = foundIso
+                            ? "Raw .iso detected: extract default.xbe + .afs with extract-xiso, and build a local AOT APK with TENSHIN_DISC."
+                            : "No default.xbe found in the selected folder.";
+                        new AlertDialog.Builder(ProjectTenshinActivity.this)
+                            .setTitle(foundIso ? "Extracted DOA3 Folder Required" : "DOA3 Disc Not Found")
+                            .setMessage(foundIso
+                                ? "A raw Xbox .iso was found in this folder.\n\n"
+                                  + "1. ProjectTenshin runs Dead or Alive 3 via AOT static recompilation (no x86 interpreter).\n"
+                                  + "2. Extract your legal DOA3 ISO (default.xbe + .afs files) or build your personal AOT APK locally:\n"
+                                  + "   TENSHIN_DISC=/path/to/doa3.iso platform/android/build_apk.sh"
+                                : "No default.xbe file was found in the selected folder.\n\n"
+                                  + "Select your extracted Dead or Alive 3 disc folder containing default.xbe.")
+                            .setPositiveButton("OK", (d, w) -> finishDiscPick("", msg, false))
+                            .setCancelable(false)
+                            .show();
                     });
                     return;
                 }
@@ -294,14 +361,14 @@ public class ProjectTenshinActivity extends SDLActivity {
                 runOnUiThread(() -> {
                     progressDlg.dismiss();
                     applyImmersiveMode();
-                    finishDiscPick(finalPath);
+                    finishDiscPick(finalPath, "Imported: " + finalPath, !finalPath.isEmpty());
                 });
             } catch (Exception e) {
                 final String err = e.getMessage() != null ? e.getMessage() : e.toString();
                 runOnUiThread(() -> {
                     progressDlg.dismiss();
-                    showDiscPrompt("Copy Failed",
-                        "Failed to copy DOA3 disc files: " + err + "\n\nCheck free storage and try again.");
+                    applyImmersiveMode();
+                    finishDiscPick("", "Copy failed: " + err, false);
                 });
             }
         }, "ProjectTenshinDiscCopy").start();

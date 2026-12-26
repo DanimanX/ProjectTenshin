@@ -4,12 +4,13 @@
 // In ROM-free CI/release builds: launches the Horizon-style touchscreen & gamepad
 // Android app with live Snapdragon/Adreno Vulkan hardware probing, embedded
 // AArch64 runtime self-tests (fiber_switch_arm64.S, portable math, D3D8/DSound),
-// interactive DOA3/Xbox touch pad preview, settings persistence, and native SAF
-// disc folder importing.
+// interactive DOA3/Xbox touch pad preview, settings persistence, and non-blocking
+// Android SAF disc folder importing.
 //
 // In local BYOD AOT builds (TENSHIN_ANDROID_HAS_AOT=1): configures the persistent
 // SPIR-V cache and Snapdragon Prime/Gold core affinity, prompts for the user's
-// legal DOA3 disc via Android SAF if not yet imported, and boots Dead or Alive 3++.
+// legal DOA3 disc via Android SAF before creating the Vulkan window if not yet
+// imported, and boots Dead or Alive 3++.
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -48,6 +49,11 @@ namespace {
 
 constexpr int kCanvasW = 640;
 constexpr int kCanvasH = 360;
+
+constexpr int kPickIdle = 0;
+constexpr int kPickBusy = 1;
+constexpr int kPickDone = 2;
+constexpr int kPickCancelled = 3;
 
 struct Color {
     uint8_t r, g, b;
@@ -98,7 +104,9 @@ std::string getCacheRoot() {
     return "./cache";
 }
 
-std::string callPickDiscFolderJni() {
+#ifdef TENSHIN_ANDROID_HAS_AOT
+// Only used BEFORE SDL_CreateWindow in local BYOD AOT builds.
+std::string callPickDiscFolderBlockingJni() {
 #ifdef __ANDROID__
     JNIEnv *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
     jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
@@ -126,19 +134,90 @@ std::string callPickDiscFolderJni() {
     return {};
 #endif
 }
+#else
+// Non-blocking SAF picker helpers so SDLThread keeps pumping Android lifecycle events
+// (WILL_ENTER_BACKGROUND / DID_ENTER_FOREGROUND / surface recreation) cleanly.
+void startPickDiscFolderAsyncJni() {
+#ifdef __ANDROID__
+    JNIEnv *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
+    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (!env || !activity) return;
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID mid = cls ? env->GetMethodID(cls, "startPickDiscFolder", "()V") : nullptr;
+    if (mid) {
+        env->CallVoidMethod(activity, mid);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    if (cls) env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+#endif
+}
+
+int getPickDiscStateJni() {
+#ifdef __ANDROID__
+    JNIEnv *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
+    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (!env || !activity) return kPickIdle;
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID mid = cls ? env->GetMethodID(cls, "getPickDiscState", "()I") : nullptr;
+    int st = kPickIdle;
+    if (mid) {
+        st = static_cast<int>(env->CallIntMethod(activity, mid));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            st = kPickIdle;
+        }
+    }
+    if (cls) env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+    return st;
+#else
+    return kPickIdle;
+#endif
+}
+
+std::string callStringMethodJni(const char *method_name) {
+#ifdef __ANDROID__
+    JNIEnv *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
+    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (!env || !activity) return {};
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID mid = cls ? env->GetMethodID(cls, method_name, "()Ljava/lang/String;") : nullptr;
+    std::string result;
+    if (mid) {
+        jstring jres = static_cast<jstring>(env->CallObjectMethod(activity, mid));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        } else if (jres) {
+            const char *utf = env->GetStringUTFChars(jres, nullptr);
+            if (utf) {
+                result = utf;
+                env->ReleaseStringUTFChars(jres, utf);
+            }
+            env->DeleteLocalRef(jres);
+        }
+    }
+    if (cls) env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+    return result;
+#else
+    (void)method_name;
+    return {};
+#endif
+}
+#endif
 
 std::string findImportedXbe(const std::string &disc_dir) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::is_directory(disc_dir, ec)) return {};
-    for (const auto &entry : fs::directory_iterator(disc_dir, ec)) {
+    for (const auto &entry : fs::recursive_directory_iterator(disc_dir, ec)) {
         if (!entry.is_regular_file(ec)) continue;
         std::string name = entry.path().filename().string();
-        std::string lower = name;
-        for (char &c : lower) {
+        for (char &c : name) {
             if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
         }
-        if (lower == "default.xbe") {
+        if (name == "default.xbe") {
             return entry.path().string();
         }
     }
@@ -190,7 +269,8 @@ void saveSettings(const std::string &path, const AndroidSettings &s) {
         << "}\n";
 }
 
-void applyRuntimeEnv(const AndroidSettings &s, const std::string &spirv_dir) {
+void applyRuntimeEnv(const AndroidSettings &s, const std::string &spirv_dir, const std::string &tmp_dir) {
+    setenv("TMPDIR", tmp_dir.c_str(), 1);
     setenv("PROJECTTENSHIN_SHADER_CACHE", spirv_dir.c_str(), 1);
     setenv("RECOMP_FULLSCREEN", "1", 1);
     setenv("RECOMP_D3D_SCALE", std::to_string(s.scale).c_str(), 1);
@@ -281,6 +361,34 @@ void drawText(SDL_Renderer *ren, float x, float y, const std::string &text, Colo
     SDL_SetRenderScale(ren, 1.0f, 1.0f);
 }
 
+// Convert normalized touch coordinates (0..1) into letterboxed 640x360 canvas coordinates.
+void touchToCanvas(float nx, float ny, int out_w, int out_h, float &cx, float &cy) {
+    const float ow = static_cast<float>(std::max(1, out_w));
+    const float oh = static_cast<float>(std::max(1, out_h));
+    const float sx = ow / static_cast<float>(kCanvasW);
+    const float sy = oh / static_cast<float>(kCanvasH);
+    const float scale = std::min(sx, sy);
+    const float vw = static_cast<float>(kCanvasW) * scale;
+    const float vh = static_cast<float>(kCanvasH) * scale;
+    const float ox = (ow - vw) * 0.5f;
+    const float oy = (oh - vh) * 0.5f;
+    cx = (nx * ow - ox) / scale;
+    cy = (ny * oh - oy) / scale;
+}
+
+bool inRect(float x, float y, SDL_FRect r) {
+    return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+}
+
+SDL_Texture *loadBackdropTexture(SDL_Renderer *ren) {
+    if (!ren) return nullptr;
+    SDL_Surface *surf = SDL_LoadPNG("launcher-background.png");
+    if (!surf) return nullptr;
+    SDL_Texture *tex = SDL_CreateTextureFromSurface(ren, surf);
+    SDL_DestroySurface(surf);
+    return tex;
+}
+
 #endif
 
 } // namespace
@@ -292,20 +400,24 @@ int main(int argc, char **argv) {
     const std::string ext_root = getExternalRoot();
     const std::string disc_dir = ext_root + "/disc";
     const std::string settings_path = ext_root + "/launcher.json";
-    const std::string spirv_dir = getCacheRoot() + "/spirv-cache";
+    const std::string cache_root = getCacheRoot();
+    const std::string spirv_dir = cache_root + "/spirv-cache";
+    const std::string tmp_dir = cache_root + "/tmp";
 
     std::error_code ec;
     std::filesystem::create_directories(disc_dir, ec);
     std::filesystem::create_directories(spirv_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
 
     AndroidSettings settings = loadSettings(settings_path);
-    applyRuntimeEnv(settings, spirv_dir);
+    applyRuntimeEnv(settings, spirv_dir, tmp_dir);
 
 #ifdef TENSHIN_ANDROID_HAS_AOT
-    // Local BYOD AOT APK: ensure the user's legal DOA3 disc is imported, then boot DOA3++.
+    // Local BYOD AOT APK: ensure the user's legal DOA3 disc is imported BEFORE creating
+    // the Vulkan window, then boot Dead or Alive 3++.
     std::string xbe = findImportedXbe(disc_dir);
     if (xbe.empty()) {
-        std::string picked = callPickDiscFolderJni();
+        std::string picked = callPickDiscFolderBlockingJni();
         if (!picked.empty()) {
             xbe = findImportedXbe(disc_dir);
             if (xbe.empty()) xbe = picked;
@@ -321,6 +433,9 @@ int main(int argc, char **argv) {
     cargv.push_back(nullptr);
     return recomp_runner_main(static_cast<int>(owned.size()), cargv.data());
 #else
+    // Use OpenGL ES for the launcher 2D UI so the standalone Vulkan probe and Android
+    // background/foreground surface transitions remain completely isolated and rock-solid.
+    SDL_SetHint(SDL_HINT_RENDER_DRIVER, "opengles2");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
         return 1;
     }
@@ -343,13 +458,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-
-    // Optional backdrop loaded from APK assets (launcher-background.png)
-    SDL_Texture *bg_tex = nullptr;
-    if (SDL_Surface *surf = SDL_LoadPNG("launcher-background.png")) {
-        bg_tex = SDL_CreateTextureFromSurface(ren, surf);
-        SDL_DestroySurface(surf);
-    }
+    SDL_Texture *bg_tex = loadBackdropTexture(ren);
 
     // Open any connected gamepads
     int pad_count = 0;
@@ -370,7 +479,7 @@ int main(int argc, char **argv) {
 
     std::string imported_xbe = findImportedXbe(disc_dir);
     std::string disc_status = imported_xbe.empty()
-        ? "No DOA3 disc imported yet."
+        ? "No extracted DOA3 disc (default.xbe) imported yet."
         : ("Imported: " + imported_xbe);
 
     projecttenshin::android::TouchPad touch_pad;
@@ -389,7 +498,6 @@ int main(int argc, char **argv) {
             : "FAIL: runtime self-test returned non-zero exit code";
     };
 
-    // Run self-tests automatically once at startup so diagnostics are immediately live.
     runEmbeddedSelfTests();
 
     const char *screen_opts[] = {"4:3", "16:9", "16:10", "ULTRAWIDE"};
@@ -417,11 +525,35 @@ int main(int argc, char **argv) {
         else if (row == 6) settings.touch_pad = !settings.touch_pad;
         else if (row == 7) settings.pin_perf = !settings.pin_perf;
         saveSettings(settings_path, settings);
-        applyRuntimeEnv(settings, spirv_dir);
+        applyRuntimeEnv(settings, spirv_dir, tmp_dir);
     };
 
+    const SDL_FRect run_test_btn{28.0f, 224.0f, 210.0f, 34.0f};
+    const SDL_FRect import_btn{28.0f, 206.0f, 236.0f, 36.0f};
+
     bool running = true;
+    bool app_paused = false;
+    bool needs_surface_refresh = false;
+
     while (running) {
+        // Poll async SAF picker state without ever blocking SDLThread
+        const int pst = getPickDiscStateJni();
+        if (pst == kPickDone || pst == kPickCancelled) {
+            const std::string picked = callStringMethodJni("consumePickDiscResult");
+            const std::string msg = callStringMethodJni("getPickDiscMessage");
+            imported_xbe = findImportedXbe(disc_dir);
+            if (!imported_xbe.empty()) {
+                disc_status = "Imported: " + imported_xbe;
+            } else if (!msg.empty()) {
+                disc_status = msg;
+            } else if (!picked.empty()) {
+                disc_status = "Selected: " + picked;
+            } else {
+                disc_status = "No default.xbe imported.";
+            }
+            needs_surface_refresh = true;
+        }
+
         int win_w = 1280, win_h = 720;
         SDL_GetRenderOutputSize(ren, &win_w, &win_h);
 
@@ -429,9 +561,17 @@ int main(int argc, char **argv) {
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT) {
                 running = false;
+            } else if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+                app_paused = true;
+                touch_pad.clear();
+            } else if (e.type == SDL_EVENT_WILL_ENTER_FOREGROUND || e.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+                app_paused = false;
+                needs_surface_refresh = true;
+            } else if (e.type == SDL_EVENT_RENDER_TARGETS_RESET || e.type == SDL_EVENT_RENDER_DEVICE_RESET) {
+                needs_surface_refresh = true;
             } else if (e.type == SDL_EVENT_GAMEPAD_ADDED) {
                 SDL_OpenGamepad(e.gdevice.which);
-            } else if (tab == TAB_TOUCH &&
+            } else if (tab == TAB_TOUCH && !app_paused &&
                        (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_MOTION ||
                         e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED)) {
                 auto pev = touch_pad.handle_event(e, win_w, win_h, true, false);
@@ -439,27 +579,25 @@ int main(int argc, char **argv) {
                     tab = TAB_DIAG;
                     touch_pad.clear();
                 }
-            } else if (e.type == SDL_EVENT_FINGER_DOWN) {
-                const float cx = e.tfinger.x * kCanvasW;
-                const float cy = e.tfinger.y * kCanvasH;
-                if (cy >= 28.0f && cy <= 58.0f) {
+            } else if (e.type == SDL_EVENT_FINGER_DOWN && !app_paused && pst != kPickBusy) {
+                float cx = 0.0f, cy = 0.0f;
+                touchToCanvas(e.tfinger.x, e.tfinger.y, win_w, win_h, cx, cy);
+                if (cy >= 28.0f && cy <= 58.0f && cx >= 0.0f && cx <= kCanvasW) {
                     int hit = static_cast<int>(cx / (static_cast<float>(kCanvasW) / TAB_COUNT));
                     tab = std::clamp(hit, 0, TAB_COUNT - 1);
                     sel_row = 0;
-                } else if (tab == TAB_TEST && cy >= 220.0f && cy <= 275.0f) {
+                } else if (tab == TAB_TEST && inRect(cx, cy, run_test_btn)) {
                     runEmbeddedSelfTests();
-                } else if (tab == TAB_DISC && cy >= 200.0f && cy <= 255.0f) {
-                    std::string picked = callPickDiscFolderJni();
-                    imported_xbe = findImportedXbe(disc_dir);
-                    if (!imported_xbe.empty()) disc_status = "Imported: " + imported_xbe;
-                    else if (!picked.empty()) disc_status = "Selected: " + picked;
-                    else disc_status = "Import cancelled or no default.xbe found.";
-                } else if (tab == TAB_SETTINGS && cy >= 76.0f && cy < 76.0f + 8 * 28.0f) {
+                } else if (tab == TAB_DISC && inRect(cx, cy, import_btn)) {
+                    disc_status = "Opening Android folder picker...";
+                    startPickDiscFolderAsyncJni();
+                } else if (tab == TAB_SETTINGS && cx >= 24.0f && cx <= kCanvasW - 24.0f &&
+                           cy >= 76.0f && cy < 76.0f + 8 * 28.0f) {
                     int row = static_cast<int>((cy - 76.0f) / 28.0f);
                     sel_row = std::clamp(row, 0, 7);
                     cycleSetting(sel_row, cx >= kCanvasW * 0.62f ? 1 : -1);
                 }
-            } else if (e.type == SDL_EVENT_KEY_DOWN) {
+            } else if (e.type == SDL_EVENT_KEY_DOWN && !app_paused) {
                 const SDL_Keycode k = e.key.key;
                 if (k == SDLK_ESCAPE || k == SDLK_AC_BACK) {
                     if (tab == TAB_TOUCH) { tab = TAB_DIAG; touch_pad.clear(); }
@@ -472,13 +610,12 @@ int main(int argc, char **argv) {
                 else if (k == SDLK_RIGHT && tab == TAB_SETTINGS) cycleSetting(sel_row, 1);
                 else if (k == SDLK_RETURN) {
                     if (tab == TAB_TEST) runEmbeddedSelfTests();
-                    else if (tab == TAB_DISC) {
-                        callPickDiscFolderJni();
-                        imported_xbe = findImportedXbe(disc_dir);
-                        disc_status = imported_xbe.empty() ? "No default.xbe found in disc/." : ("Imported: " + imported_xbe);
+                    else if (tab == TAB_DISC && pst != kPickBusy) {
+                        disc_status = "Opening Android folder picker...";
+                        startPickDiscFolderAsyncJni();
                     }
                 }
-            } else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+            } else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && !app_paused) {
                 const auto b = e.gbutton.button;
                 if (b == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) { tab = (tab + TAB_COUNT - 1) % TAB_COUNT; sel_row = 0; }
                 else if (b == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) { tab = (tab + 1) % TAB_COUNT; sel_row = 0; }
@@ -488,16 +625,31 @@ int main(int argc, char **argv) {
                 else if (b == SDL_GAMEPAD_BUTTON_DPAD_RIGHT && tab == TAB_SETTINGS) cycleSetting(sel_row, 1);
                 else if (b == SDL_GAMEPAD_BUTTON_SOUTH) {
                     if (tab == TAB_TEST) runEmbeddedSelfTests();
-                    else if (tab == TAB_DISC) {
-                        callPickDiscFolderJni();
-                        imported_xbe = findImportedXbe(disc_dir);
-                        disc_status = imported_xbe.empty() ? "No default.xbe found in disc/." : ("Imported: " + imported_xbe);
+                    else if (tab == TAB_DISC && pst != kPickBusy) {
+                        disc_status = "Opening Android folder picker...";
+                        startPickDiscFolderAsyncJni();
                     }
                 } else if (b == SDL_GAMEPAD_BUTTON_EAST && tab == TAB_TOUCH) {
                     tab = TAB_DIAG;
                     touch_pad.clear();
                 }
             }
+        }
+
+        if (app_paused) {
+            SDL_Delay(50);
+            continue;
+        }
+
+        if (needs_surface_refresh) {
+            needs_surface_refresh = false;
+            touch_pad.release_texture();
+            if (bg_tex) {
+                SDL_DestroyTexture(bg_tex);
+                bg_tex = nullptr;
+            }
+            SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+            bg_tex = loadBackdropTexture(ren);
         }
 
         // Render UI on logical 640x360 canvas
@@ -577,7 +729,7 @@ int main(int argc, char **argv) {
             drawText(ren, 36, 174, "- DirectSound 3936, Xbox ADPCM, HRTF, reverb & CRI Sofdec", kMuted);
             drawText(ren, 36, 190, "- Xbox kernel memory, threads, crypto, RTL & save journal", kMuted);
 
-            fillRect(ren, {28, 224, 210, 34}, kGold, 220);
+            fillRect(ren, run_test_btn, kGold, 220);
             drawText(ren, 52, 237, "RUN SELF-TEST SUITE", kDark);
 
             if (test_ran) {
@@ -625,17 +777,20 @@ int main(int argc, char **argv) {
         } else if (tab == TAB_DISC) {
             fillRect(ren, {16, 68, kCanvasW - 32, 268}, kBar, 215);
             drawText(ren, 28, 84, "BRING YOUR OWN DISC (BYOD) — DEAD OR ALIVE 3", kGold);
-            drawText(ren, 28, 108, "Zero copyrighted Xbox binaries or game files are shipped in this APK.", kWhite);
-            drawText(ren, 28, 126, "1. Tap IMPORT DISC FOLDER to copy your extracted DOA3 disc (default.xbe", kMuted);
-            drawText(ren, 28, 142, "   and data folders) into Android app storage via Android SAF.", kMuted);
-            drawText(ren, 28, 160, "2. Build your personal AOT APK locally from your DOA3 ISO:", kMuted);
-            drawText(ren, 28, 176, "   TENSHIN_DISC=/path/to/doa3.iso platform/android/build_apk.sh", kCyan);
+            drawText(ren, 28, 106, "ROM-FREE RELEASE APK: no lifted x86 game code is shipped (no x86 interpreter).", kWhite);
+            drawText(ren, 28, 124, "1. Tap IMPORT to copy your extracted DOA3 folder (default.xbe + .afs) into app storage.", kMuted);
+            drawText(ren, 28, 142, "2. To boot and play DOA3 on Android, build your personal AOT APK locally on PC/Mac:", kMuted);
+            drawText(ren, 28, 160, "   TENSHIN_DISC=/path/to/doa3.iso platform/android/build_apk.sh", kCyan);
+            drawText(ren, 28, 178, "   (Raw .iso files cannot boot directly without AOT lifting via xboxrecomp.)", kGold);
 
-            fillRect(ren, {28, 206, 230, 36}, kGold, 220);
-            drawText(ren, 48, 220, "IMPORT DOA3 DISC FOLDER", kDark);
+            fillRect(ren, import_btn, pst == kPickBusy ? kMuted : kGold, 220);
+            drawText(ren, 44, 220, pst == kPickBusy ? "IMPORTING DISC..." : "IMPORT DOA3 DISC FOLDER", kDark);
 
-            drawText(ren, 28, 264, disc_status.substr(0, 72), imported_xbe.empty() ? kGold : kLime);
-            drawText(ren, 28, 286, "Storage: " + disc_dir.substr(0, 66), kMuted);
+            drawText(ren, 28, 258, disc_status.substr(0, 72), imported_xbe.empty() ? kGold : kLime);
+            if (disc_status.size() > 72) {
+                drawText(ren, 28, 274, disc_status.substr(72, 72), imported_xbe.empty() ? kGold : kLime);
+            }
+            drawText(ren, 28, 298, "Storage: " + disc_dir.substr(0, 66), kMuted);
         }
 
         SDL_RenderPresent(ren);
