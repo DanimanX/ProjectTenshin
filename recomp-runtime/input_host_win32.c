@@ -29,6 +29,16 @@ static SDL_Gamepad *pads[RECOMP_INPUT_PORT_COUNT];
 static RecompInputGamepad touch_pad_state;
 static bool touch_pad_active;
 
+bool recomp_input_host_has_physical_gamepad(void)
+{
+    for (uint32_t port = 0u; port < RECOMP_INPUT_PORT_COUNT; ++port) {
+        if (pads[port] != NULL && SDL_GamepadConnected(pads[port])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void recomp_input_host_set_touch_state(
     uint16_t buttons,
     const uint8_t analog[RECOMP_INPUT_ANALOG_BUTTON_COUNT],
@@ -517,8 +527,15 @@ static bool sample(uint32_t port, RecompInputGamepad *gamepad, uint16_t *stick_c
     if (host != NULL) read_pad(host, gamepad);
     /* The keyboard drives port 0 only, so port 0 is always there. */
     if (port != 0u && host == NULL) return false;
-    /* Keys first, so the keyboard's Tab (L3) and menu buttons reach the combo hook. */
+    /* Keys first, so the keyboard's Tab (L3) and menu buttons reach the combo hook.
+       On Android, Bluetooth controllers also expose KEYBOARD classes and emit
+       fallback KEYCODE_ENTER/BACK events on A/B presses — skip keyboard merging
+       whenever a physical gamepad is active on port 0. */
+#ifdef __ANDROID__
+    const bool keys = port == 0u && host == NULL && merge_keyboard(gamepad);
+#else
     const bool keys = port == 0u && merge_keyboard(gamepad);
+#endif
     if (port == 0u && touch_pad_active) {
         gamepad->buttons |= touch_pad_state.buttons;
         for (unsigned i = 0; i < RECOMP_INPUT_ANALOG_BUTTON_COUNT; ++i) {

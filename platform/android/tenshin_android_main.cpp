@@ -78,7 +78,7 @@ struct AndroidSettings {
     int volume = 100;          // 0, 25, 50, 75, 100
     std::string screen = "16:9";
     std::string depth = "auto"; // auto, d24s8, d32s8
-    bool simple_water = false;
+    bool simple_water = true;
     bool touch_pad = true;
     bool pin_perf = true;
 };

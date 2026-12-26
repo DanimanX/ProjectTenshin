@@ -10,6 +10,9 @@
 #include "../platform/linux/vulkan_freedreno.h"
 
 #include <SDL3/SDL.h>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -18,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -32,8 +36,13 @@ namespace {
 constexpr uint32_t kTextureSlots = 4096u;
 constexpr uint32_t kPaletteBytes = 256u * 4u;
 constexpr uint64_t kTargetByteLimit = 64u * 1024u * 1024u;
+#ifdef __ANDROID__
+constexpr uint32_t kInitialVertexCapacity = 4u * 1024u * 1024u;  // 4 MB (Adreno staging)
+constexpr uint32_t kInitialIndexCapacity = 2u * 1024u * 1024u;   // 2 MB
+#else
 constexpr uint32_t kInitialVertexCapacity = 32u * 1024u * 1024u; // 32 MB
 constexpr uint32_t kInitialIndexCapacity = 16u * 1024u * 1024u;  // 16 MB
+#endif
 // TransformUniforms in floats: the header every draw pushes, then the
 // fixed-function lighting block. SDL's Vulkan backend binds 4 KB per uniform
 // slot, so vertex program constants live in their own slot.
@@ -178,6 +187,7 @@ struct TextureEntry {
     uint32_t mip_levels = 0;
     uint8_t palette[kPaletteBytes]{};
     uint64_t fingerprint = 0;
+    uint64_t last_verified_present = UINT64_MAX;
     SDL_GPUTexture *texture = nullptr;
 };
 
@@ -468,6 +478,8 @@ struct RecompD3dPresenter {
     SDL_GPUBuffer *draw_index_buffer = nullptr;
     SDL_GPUTransferBuffer *draw_vertex_transfer = nullptr;
     SDL_GPUTransferBuffer *draw_index_transfer = nullptr;
+    SDL_GPUTransferBuffer *tex_upload_transfer = nullptr;
+    uint32_t tex_upload_capacity = 0u;
     uint32_t draw_vertex_capacity = kInitialVertexCapacity;
     uint32_t draw_index_capacity = kInitialIndexCapacity;
     uint32_t draw_vertex_used = 0u;
@@ -481,6 +493,7 @@ struct RecompD3dPresenter {
 
     // Shader & Pipeline caches
     std::mutex shader_mutex;
+    std::mutex pipeline_mutex;
     std::unordered_map<uint64_t, ShaderPair> shader_cache;
     std::unordered_map<PipelineKey, SDL_GPUGraphicsPipeline *, PipelineKeyHash> pipelines;
     std::thread precompile_thread;
@@ -509,6 +522,12 @@ struct RecompD3dPresenter {
     std::chrono::steady_clock::time_point second_start{}, last_present{};
     uint32_t second_presents = 0u;
     double second_max_ms = 0.0;
+    uint32_t second_flushes = 0u;
+    uint32_t second_tex_uploads = 0u;
+    uint32_t second_pipes = 0u;
+    double second_flush_ms = 0.0;
+    double second_swap_ms = 0.0;
+    double second_submit_ms = 0.0;
 
     float scale = 1.0f;
     bool widescreen = false;
@@ -607,6 +626,18 @@ extern "C" void recomp_android_touch_handle_event(const SDL_Event *event, int wi
 void pumpEvents(RecompD3dPresenter *presenter)
 {
     SDL_PumpEvents();
+#if defined(__ANDROID__) && defined(RECOMP_ANDROID_TOUCH_OVERLAY)
+    // Poll SDL gamepads on the real presenter thread so Bluetooth/USB hotplug
+    // is detected immediately on Android and the touch overlay hides cleanly.
+    {
+        static Uint64 last_pad_poll = 0u;
+        const Uint64 now = SDL_GetTicks();
+        if (now - last_pad_poll >= 500u) {
+            last_pad_poll = now;
+            SDL_UpdateGamepads();
+        }
+    }
+#endif
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
 #if defined(__ANDROID__) && defined(RECOMP_ANDROID_TOUCH_OVERLAY)
@@ -659,12 +690,28 @@ void reportPerformance(RecompD3dPresenter *presenter)
     const double elapsed_ms = std::chrono::duration<double, std::milli>(now - presenter->second_start).count();
     if (elapsed_ms < 1000.0) return;
     const uint32_t frames = presenter->second_presents - 1u;
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "ProjectTenshinPerf",
+        "present=%u fps=%.2f frame_ms=%.2f max_ms=%.1f draws=%u flushes=%u tex_up=%u pipes=%u flush_ms=%.2f swap_ms=%.2f submit_ms=%.2f",
+        presenter->present_count, frames * 1000.0 / elapsed_ms, elapsed_ms / frames,
+        presenter->second_max_ms, presenter->draw_count / frames,
+        presenter->second_flushes / frames, presenter->second_tex_uploads / frames,
+        presenter->second_pipes, presenter->second_flush_ms / frames,
+        presenter->second_swap_ms / frames, presenter->second_submit_ms / frames);
+#else
     std::fprintf(stderr, "recomp performance: present=%u fps=%.2f frame_ms=%.3f max_ms=%.1f draws=%u\n",
         presenter->present_count, frames * 1000.0 / elapsed_ms, elapsed_ms / frames,
         presenter->second_max_ms, presenter->draw_count / frames);
+#endif
     presenter->second_presents = 1u;
     presenter->second_start = now;
     presenter->second_max_ms = 0.0;
+    presenter->second_flushes = 0u;
+    presenter->second_tex_uploads = 0u;
+    presenter->second_pipes = 0u;
+    presenter->second_flush_ms = 0.0;
+    presenter->second_swap_ms = 0.0;
+    presenter->second_submit_ms = 0.0;
     presenter->draw_count = 0u;
 }
 
@@ -1071,45 +1118,79 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
 
     const auto cached = presenter->texture_index.equal_range(desc.data);
     const bool fingerprinted = !linear_bgra && draw.texture_bytes != nullptr;
-    const uint64_t fingerprint = fingerprinted
-        ? textureFingerprint(draw.texture_bytes, draw.texture_byte_count) : 0u;
+    bool fingerprint_computed = false;
+    uint64_t fingerprint = 0u;
+    const auto get_fingerprint = [&]() -> uint64_t {
+        if (!fingerprint_computed) {
+            fingerprint = textureFingerprint(draw.texture_bytes, draw.texture_byte_count);
+            fingerprint_computed = true;
+        }
+        return fingerprint;
+    };
+
+    const auto acquire_tex_transfer = [&](uint32_t bytes) -> SDL_GPUTransferBuffer * {
+        if (bytes == 0u) return nullptr;
+        if (!presenter->tex_upload_transfer || presenter->tex_upload_capacity < bytes) {
+            if (presenter->tex_upload_transfer) {
+                SDL_ReleaseGPUTransferBuffer(presenter->device, presenter->tex_upload_transfer);
+                presenter->tex_upload_transfer = nullptr;
+                presenter->tex_upload_capacity = 0u;
+            }
+            const uint32_t cap = std::max(bytes, 4u * 1024u * 1024u);
+            SDL_GPUTransferBufferCreateInfo tbuf_info{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, cap, 0};
+            presenter->tex_upload_transfer = SDL_CreateGPUTransferBuffer(presenter->device, &tbuf_info);
+            if (presenter->tex_upload_transfer) presenter->tex_upload_capacity = cap;
+        }
+        return presenter->tex_upload_transfer;
+    };
 
     for (auto it = cached.first; it != cached.second; ++it) {
         TextureEntry &entry = presenter->textures[it->second];
         if (entry.format_byte == desc.format_byte &&
             entry.width == desc.width && entry.height == desc.height && entry.mip_levels == levels &&
             (!palettized || std::memcmp(entry.palette, draw.palette_bytes, kPaletteBytes) == 0)) {
-            if (fingerprinted && entry.fingerprint != fingerprint) {
-                unindexTexture(presenter, it->second);
-                retireTexture(presenter, entry);
-                entry.used = false;
-                break;
+            if (fingerprinted) {
+                // Within the same frame, static swizzled/compressed textures do not mutate;
+                // skip re-hashing 128 guest-RAM cache lines on every draw call.
+                if (entry.last_verified_present != presenter->present_count) {
+                    const uint64_t fp = get_fingerprint();
+                    if (entry.fingerprint != fp) {
+                        unindexTexture(presenter, it->second);
+                        retireTexture(presenter, entry);
+                        entry.used = false;
+                        break;
+                    }
+                    entry.last_verified_present = presenter->present_count;
+                }
             }
             if (linear_bgra && draw.texture_bytes != nullptr && draw.texture_byte_count > 0u) {
-                // Queued draws sampled the old contents; record them before the upload.
-                if (!presenter->segment.draws.empty()) flushSegment(presenter);
-                const uint32_t tbuf_size = desc.width * desc.height * 4u;
-                SDL_GPUTransferBufferCreateInfo tbuf_info{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, tbuf_size, 0};
-                SDL_GPUTransferBuffer *tbuf = SDL_CreateGPUTransferBuffer(presenter->device, &tbuf_info);
-                if (tbuf) {
-                    void *map = SDL_MapGPUTransferBuffer(presenter->device, tbuf, false);
-                    if (map) {
-                        const auto *src = static_cast<const uint8_t *>(draw.texture_bytes);
-                        auto *dst = static_cast<uint8_t *>(map);
-                        for (uint32_t y = 0u; y < desc.height; ++y) {
-                            std::memcpy(dst + y * (desc.width * 4u), src + y * desc.pitch, desc.width * 4u);
-                        }
-                        SDL_UnmapGPUTransferBuffer(presenter->device, tbuf);
-                        SDL_GPUCommandBuffer *cmdbuf = getCommandBuffer(presenter);
-                        SDL_GPUCopyPass *cpass = SDL_BeginGPUCopyPass(cmdbuf);
-                        if (cpass) {
-                            SDL_GPUTextureTransferInfo src_info{tbuf, 0, desc.width, desc.height};
-                            SDL_GPUTextureRegion dst_reg{entry.texture, 0, 0, 0, 0, 0, desc.width, desc.height, 1};
-                            SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
-                            SDL_EndGPUCopyPass(cpass);
+                const uint64_t fp = get_fingerprint();
+                if (entry.fingerprint != fp) {
+                    // Queued draws sampled the old contents; record them before the upload.
+                    if (!presenter->segment.draws.empty()) flushSegment(presenter);
+                    const uint32_t tbuf_size = desc.width * desc.height * 4u;
+                    SDL_GPUTransferBuffer *tbuf = acquire_tex_transfer(tbuf_size);
+                    if (tbuf) {
+                        void *map = SDL_MapGPUTransferBuffer(presenter->device, tbuf, true);
+    ++presenter->second_tex_uploads;
+                        if (map) {
+                            const auto *src = static_cast<const uint8_t *>(draw.texture_bytes);
+                            auto *dst = static_cast<uint8_t *>(map);
+                            for (uint32_t y = 0u; y < desc.height; ++y) {
+                                std::memcpy(dst + y * (desc.width * 4u), src + y * desc.pitch, desc.width * 4u);
+                            }
+                            SDL_UnmapGPUTransferBuffer(presenter->device, tbuf);
+                            SDL_GPUCommandBuffer *cmdbuf = getCommandBuffer(presenter);
+                            SDL_GPUCopyPass *cpass = SDL_BeginGPUCopyPass(cmdbuf);
+                            if (cpass) {
+                                SDL_GPUTextureTransferInfo src_info{tbuf, 0, desc.width, desc.height};
+                                SDL_GPUTextureRegion dst_reg{entry.texture, 0, 0, 0, 0, 0, desc.width, desc.height, 1};
+                                SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
+                                SDL_EndGPUCopyPass(cpass);
+                            }
                         }
                     }
-                    SDL_ReleaseGPUTransferBuffer(presenter->device, tbuf);
+                    entry.fingerprint = fp;
                 }
             }
             return entry.texture;
@@ -1189,14 +1270,14 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
     SDL_GPUTexture *gpu_tex = SDL_CreateGPUTexture(presenter->device, &tex_info);
     if (!gpu_tex) return nullptr;
 
-    SDL_GPUTransferBufferCreateInfo tbuf_info{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, upload_size, 0};
-    SDL_GPUTransferBuffer *tbuf = SDL_CreateGPUTransferBuffer(presenter->device, &tbuf_info);
+    SDL_GPUTransferBuffer *tbuf = acquire_tex_transfer(upload_size);
     if (!tbuf) {
         SDL_ReleaseGPUTexture(presenter->device, gpu_tex);
         return nullptr;
     }
 
-    void *map = SDL_MapGPUTransferBuffer(presenter->device, tbuf, false);
+    void *map = SDL_MapGPUTransferBuffer(presenter->device, tbuf, true);
+    ++presenter->second_tex_uploads;
     if (map) {
         std::memcpy(map, upload_bytes, upload_size);
         SDL_UnmapGPUTransferBuffer(presenter->device, tbuf);
@@ -1225,7 +1306,6 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
             SDL_EndGPUCopyPass(cpass);
         }
     }
-    SDL_ReleaseGPUTransferBuffer(presenter->device, tbuf);
 
     const uint32_t slot = presenter->next_texture_slot;
     TextureEntry &entry = presenter->textures[slot];
@@ -1239,7 +1319,8 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
     entry.width = desc.width;
     entry.height = desc.height;
     entry.mip_levels = levels;
-    entry.fingerprint = fingerprint;
+    entry.fingerprint = (fingerprinted || linear_bgra) ? get_fingerprint() : 0u;
+    entry.last_verified_present = presenter->present_count;
     entry.texture = gpu_tex;
     if (palettized) std::memcpy(entry.palette, draw.palette_bytes, kPaletteBytes);
 
@@ -1659,7 +1740,7 @@ layout(set = 1, binding = 0, std140) uniform TransformUniforms {
 } u;
 )";
 
-static const char kGlslUniformsFragment[] = R"(
+static const char kGlslUniformsFragmentHeader[] = R"(
 layout(set = 3, binding = 0, std140) uniform TransformUniforms {
     mat4 wvp[4];
     vec4 draw_flags;
@@ -1699,7 +1780,9 @@ layout(set = 3, binding = 0, std140) uniform TransformUniforms {
     vec4 light_specular[8];
     vec4 light_view;
 } u;
+)";
 
+static const char kGlslWaterFragmentHelpers[] = R"(
 layout(set = 2, binding = 2) uniform sampler2D scene_color;
 layout(set = 2, binding = 3) uniform sampler2D scene_depth;
 
@@ -1777,7 +1860,8 @@ vec3 water_trace(vec3 p, vec3 r, vec2 pixel, out float hit) {
 )";
 
 std::string buildGlslVertexShader(const RecompD3dVertexLayout &layout, uint32_t fvf,
-                                  uint32_t program_count, const uint32_t (*program_tokens)[4])
+                                  uint32_t program_count, const uint32_t (*program_tokens)[4],
+                                  bool simple_water)
 {
     const bool has_normal = layout.normal_offset != RECOMP_D3D_FVF_ABSENT;
     const bool has_diffuse = layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT;
@@ -1833,14 +1917,18 @@ std::string buildGlslVertexShader(const RecompD3dVertexLayout &layout, uint32_t 
     }
     s += "layout(location = 7) out vec3 v_lit_specular;\n";
     s += "layout(location = 8) out float v_fog;\n";
-    s += "layout(location = 9) out vec3 v_water_pos;\n";
-    s += "layout(location = 10) out vec2 v_water_tilt;\n";
+    if (!simple_water) {
+        s += "layout(location = 9) out vec3 v_water_pos;\n";
+        s += "layout(location = 10) out vec2 v_water_tilt;\n";
+    }
 
     s += "void main() {\n";
     s += "    v_lit_specular = vec3(0.0);\n";
     s += "    v_fog = 1.0;\n";
-    s += "    v_water_pos = vec3(0.0);\n";
-    s += "    v_water_tilt = vec2(0.0);\n";
+    if (!simple_water) {
+        s += "    v_water_pos = vec3(0.0);\n";
+        s += "    v_water_tilt = vec2(0.0);\n";
+    }
 
     bool has_prog = false;
     if (program_count) {
@@ -1946,7 +2034,7 @@ std::string buildGlslVertexShader(const RecompD3dVertexLayout &layout, uint32_t 
 
         s += "    v_reflection_coord = vec2(0.0);\n";
         // As in the MSL source above.
-        if (has_texcoord && !layout.pretransformed) {
+        if (!simple_water && has_texcoord && !layout.pretransformed) {
             s += "    v_water_pos = (u.water_world * vec4(in_position, 1.0)).xyz;\n";
             if (has_normal) {
                 s += "    vec3 water_normal = in_normal.x * u.water_world[0].xyz / dot(u.water_world[0].xyz, u.water_world[0].xyz)\n";
@@ -1993,16 +2081,19 @@ std::string buildGlslVertexShader(const RecompD3dVertexLayout &layout, uint32_t 
 }
 
 std::string buildGlslFragmentShader(const RecompD3dVertexLayout &layout, uint32_t fvf,
-                                    uint32_t program_count)
+                                    uint32_t program_count, bool simple_water)
 {
     const bool has_diffuse = layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT;
     const bool four_coords = (layout.texcoord_count == 4u);
     const bool two_coords = (layout.texcoord_count == 2u);
 
     std::string s;
-    s.reserve(4096);
+    s.reserve(simple_water ? 2560 : 6144);
     s += "#version 450\n";
-    s += kGlslUniformsFragment;
+    s += kGlslUniformsFragmentHeader;
+    if (!simple_water) {
+        s += kGlslWaterFragmentHelpers;
+    }
     s += "layout(set = 2, binding = 0) uniform sampler2D guest_texture;\n";
     s += "layout(set = 2, binding = 1) uniform sampler2D alpha_mask;\n";
     s += "layout(location = 0) in vec4 v_color;\n";
@@ -2020,8 +2111,10 @@ std::string buildGlslFragmentShader(const RecompD3dVertexLayout &layout, uint32_
     }
     s += "layout(location = 7) in vec3 v_lit_specular;\n";
     s += "layout(location = 8) in float v_fog;\n";
-    s += "layout(location = 9) in vec3 v_water_pos;\n";
-    s += "layout(location = 10) in vec2 v_water_tilt;\n";
+    if (!simple_water) {
+        s += "layout(location = 9) in vec3 v_water_pos;\n";
+        s += "layout(location = 10) in vec2 v_water_tilt;\n";
+    }
 
     s += "layout(location = 0) out vec4 out_color;\n";
     s += "void main() {\n";
@@ -2032,30 +2125,32 @@ std::string buildGlslFragmentShader(const RecompD3dVertexLayout &layout, uint32_
         s += "    if (u.reflection_flags.z > 0.5) refl_tc /= v_program_q.y;\n";
     }
     s += "    vec4 shaded = v_color;\n";
-    s += "    float water_fresnel = 0.0, water_crest = 0.0;\n";
-    s += "    vec3 water_n = vec3(0.0, 1.0, 0.0), water_v = vec3(0.0, 1.0, 0.0), water_spec = vec3(0.0), water_scatter = vec3(0.0);\n";
-    s += "    float water_footprint = length(fwidth(v_water_pos.xz));\n";
-    s += "    if (u.water_sun.w > 0.5) {\n";
-    s += "        bool sea = u.water_sun.w > 1.5;\n";
-    s += "        vec4 w = water_surface(v_water_pos.xz, u.water_eye.w, water_footprint, u.water_flow.xy,\n";
-    s += "            sea ? 1.6 : 7.0, sea ? 0.05 : 0.03);\n";
-    s += "        w.xy -= v_water_tilt;\n";
-    s += "        water_n = normalize(vec3(-w.x, 1.0, -w.y));\n";
-    s += "        water_v = normalize(u.water_eye.xyz - v_water_pos);\n";
-    s += "        vec3 hv = normalize(water_v + u.water_sun.xyz);\n";
-    s += "        float nv = max(dot(water_n, water_v), 0.001), nh = clamp(dot(water_n, hv), 0.0, 1.0);\n";
-    s += "        water_fresnel = 0.02 + 0.98 * pow(1.0 - nv, 5.0);\n";
-    s += "        float a2 = 0.002 + 2.0 * w.w, dn = nh * nh * (a2 - 1.0) + 1.0;\n";
-    s += "        float sun_fresnel = 0.02 + 0.98 * pow(1.0 - clamp(dot(water_v, hv), 0.0, 1.0), 5.0);\n";
-    s += "        water_spec = u.water_sun_color.rgb * (4.0 * a2 / (3.14159 * dn * dn) * sun_fresnel *\n";
-    s += "            clamp(dot(water_n, u.water_sun.xyz), 0.0, 1.0) / (4.0 * nv));\n";
-    s += "        if (u.fog_params.x > 0.5) water_spec *= v_fog;\n";
-    s += "        float back = pow(clamp(dot(normalize(-water_v.xz + 0.0001), normalize(u.water_sun.xz + 0.0001)), 0.0, 1.0), 4.0);\n";
-    s += "        water_crest = clamp(w.z, 0.0, 1.0);\n";
-    s += "        water_scatter = u.water_sun_color.rgb * (water_crest * water_crest * (0.3 + 0.7 * back));\n";
-    s += "        vec3 r = (u.water_view * vec4(reflect(-water_v, water_n), 0.0)).xyz;\n";
-    s += "        tc = (u.reflection_transform * vec4(r, 1.0)).xy;\n";
-    s += "    }\n";
+    if (!simple_water) {
+        s += "    float water_fresnel = 0.0, water_crest = 0.0;\n";
+        s += "    vec3 water_n = vec3(0.0, 1.0, 0.0), water_v = vec3(0.0, 1.0, 0.0), water_spec = vec3(0.0), water_scatter = vec3(0.0);\n";
+        s += "    float water_footprint = length(fwidth(v_water_pos.xz));\n";
+        s += "    if (u.water_sun.w > 0.5) {\n";
+        s += "        bool sea = u.water_sun.w > 1.5;\n";
+        s += "        vec4 w = water_surface(v_water_pos.xz, u.water_eye.w, water_footprint, u.water_flow.xy,\n";
+        s += "            sea ? 1.6 : 7.0, sea ? 0.05 : 0.03);\n";
+        s += "        w.xy -= v_water_tilt;\n";
+        s += "        water_n = normalize(vec3(-w.x, 1.0, -w.y));\n";
+        s += "        water_v = normalize(u.water_eye.xyz - v_water_pos);\n";
+        s += "        vec3 hv = normalize(water_v + u.water_sun.xyz);\n";
+        s += "        float nv = max(dot(water_n, water_v), 0.001), nh = clamp(dot(water_n, hv), 0.0, 1.0);\n";
+        s += "        water_fresnel = 0.02 + 0.98 * pow(1.0 - nv, 5.0);\n";
+        s += "        float a2 = 0.002 + 2.0 * w.w, dn = nh * nh * (a2 - 1.0) + 1.0;\n";
+        s += "        float sun_fresnel = 0.02 + 0.98 * pow(1.0 - clamp(dot(water_v, hv), 0.0, 1.0), 5.0);\n";
+        s += "        water_spec = u.water_sun_color.rgb * (4.0 * a2 / (3.14159 * dn * dn) * sun_fresnel *\n";
+        s += "            clamp(dot(water_n, u.water_sun.xyz), 0.0, 1.0) / (4.0 * nv));\n";
+        s += "        if (u.fog_params.x > 0.5) water_spec *= v_fog;\n";
+        s += "        float back = pow(clamp(dot(normalize(-water_v.xz + 0.0001), normalize(u.water_sun.xz + 0.0001)), 0.0, 1.0), 4.0);\n";
+        s += "        water_crest = clamp(w.z, 0.0, 1.0);\n";
+        s += "        water_scatter = u.water_sun_color.rgb * (water_crest * water_crest * (0.3 + 0.7 * back));\n";
+        s += "        vec3 r = (u.water_view * vec4(reflect(-water_v, water_n), 0.0)).xyz;\n";
+        s += "        tc = (u.reflection_transform * vec4(r, 1.0)).xy;\n";
+        s += "    }\n";
+    }
     s += "    if (u.reflection_flags.x > 0.5 && u.reflection_flags.x < 2.5) {\n";
     s += "        vec4 base = texture(guest_texture, tc);\n";
     s += "        base.a *= u.reflection_diffuse.a;\n";
@@ -2122,44 +2217,46 @@ std::string buildGlslFragmentShader(const RecompD3dVertexLayout &layout, uint32_
     s += "            (func == 6 && alpha >= ref);\n";
     s += "        if (!alpha_pass) discard;\n";
     s += "    }\n";
-    s += "    if (u.water_sun.w > 0.5) {\n";
-    s += "        bool sea = u.water_sun.w > 1.5, film = u.water_sun.w > 2.5 && u.water_sun.w < 3.5;\n";
-    s += "        float cover = film ? clamp(v_color.a * 3.0, 0.0, 1.0) : u.water_sun.w > 3.5 ?\n";
-    s += "            clamp((v_color.a - 0.2) * 5.0, 0.0, 1.0) : sea ? 1.0 : clamp(shaded.a, 0.0, 1.0);\n";
-    s += "        vec3 r = reflect(-water_v, water_n);\n";
-    s += "        r = normalize(vec3(r.x, max(r.y, 0.02), r.z));\n";
-    s += "        vec3 sky = mix(u.water_sky.rgb, u.water_sky.rgb * vec3(0.55, 0.7, 1.0), clamp(r.y, 0.0, 1.0));\n";
-    s += "        vec3 mirror = sea ? sky : shaded.rgb * 0.9;\n";
-    s += "        vec3 absorb = sea ? vec3(0.9, 0.16, 0.11) : vec3(1.2, 0.55, 0.7);\n";
-    s += "        vec3 body = dot(u.water_sky.rgb, vec3(0.333)) * (sea ? vec3(0.02, 0.3, 0.34) : vec3(0.02, 0.05, 0.04));\n";
-    s += "        vec3 under = body;\n";
-    s += "        float depth = 10.0, opacity = 0.5 + 0.5 * water_fresnel;\n";
-    s += "        if (u.water_scene.x > 0.5) {\n";
-    s += "            vec2 uv = gl_FragCoord.xy * u.water_flow.zw;\n";
-    s += "            vec3 bed = water_world_at(uv, water_depth_at(uv));\n";
-    s += "            depth = film ? 0.02 + 0.12 * cover : v_water_pos.y - bed.y;\n";
-    s += "            vec2 bent = uv + water_n.xz * 0.03 * clamp(depth, 0.0, 1.0);\n";
-    s += "            vec3 bent_bed = water_world_at(bent, water_depth_at(bent));\n";
-    s += "            if (!film && bent_bed.y > v_water_pos.y) { bent = uv; bent_bed = bed; }\n";
-    s += "            vec3 bed_color = textureLod(scene_color, bent, 0.0).rgb;\n";
-    s += "            if (sea) bed_color *= 1.0 + 1.5 * water_caustic(bent_bed.xz, u.water_eye.w) *\n";
-    s += "                exp(-1.5 * depth) * u.water_sun_color.rgb * clamp(2.0 * u.water_sun.y, 0.0, 1.0);\n";
-    s += "            vec3 through = exp(-absorb * (film ? depth / max(water_v.y, 0.1) : distance(bent_bed, v_water_pos)));\n";
-    s += "            under = bed_color * through + body * (1.0 - through);\n";
-    s += "            float hit;\n";
-    s += "            vec3 traced = water_trace(v_water_pos, r, gl_FragCoord.xy, hit);\n";
-    s += "            mirror = mix(mirror, traced, hit);\n";
-    s += "            opacity = 1.0;\n";
-    s += "        }\n";
-    s += "        float reflectance = max(water_fresnel, sea ? 0.04 : 0.55);\n";
-    s += "        vec3 color = mix(under + body * water_scatter * 3.0, mirror, reflectance) + water_spec;\n";
-    s += "        float foam = film || u.water_sun.w > 3.5\n";
-    s += "            ? clamp(1.0 - cover / 0.3, 0.0, 1.0) * clamp(cover / 0.05, 0.0, 1.0) * clamp(0.3 + water_crest, 0.0, 1.0)\n";
-    s += "            : clamp(1.0 - depth / 0.06, 0.0, 1.0) * clamp(0.4 + water_crest, 0.0, 1.0);\n";
-    s += "        color = mix(color, dot(u.water_sky.rgb, vec3(0.333)) * 1.1 + 0.2 * u.water_sun_color.rgb, 0.8 * foam);\n";
-    s += "        float alpha = cover * max(opacity * clamp(depth / 0.02, 0.0, 1.0), 0.8 * foam);\n";
-    s += "        shaded = vec4(color * alpha, alpha);\n";
-    s += "    }\n";
+    if (!simple_water) {
+        s += "    if (u.water_sun.w > 0.5) {\n";
+        s += "        bool sea = u.water_sun.w > 1.5, film = u.water_sun.w > 2.5 && u.water_sun.w < 3.5;\n";
+        s += "        float cover = film ? clamp(v_color.a * 3.0, 0.0, 1.0) : u.water_sun.w > 3.5 ?\n";
+        s += "            clamp((v_color.a - 0.2) * 5.0, 0.0, 1.0) : sea ? 1.0 : clamp(shaded.a, 0.0, 1.0);\n";
+        s += "        vec3 r = reflect(-water_v, water_n);\n";
+        s += "        r = normalize(vec3(r.x, max(r.y, 0.02), r.z));\n";
+        s += "        vec3 sky = mix(u.water_sky.rgb, u.water_sky.rgb * vec3(0.55, 0.7, 1.0), clamp(r.y, 0.0, 1.0));\n";
+        s += "        vec3 mirror = sea ? sky : shaded.rgb * 0.9;\n";
+        s += "        vec3 absorb = sea ? vec3(0.9, 0.16, 0.11) : vec3(1.2, 0.55, 0.7);\n";
+        s += "        vec3 body = dot(u.water_sky.rgb, vec3(0.333)) * (sea ? vec3(0.02, 0.3, 0.34) : vec3(0.02, 0.05, 0.04));\n";
+        s += "        vec3 under = body;\n";
+        s += "        float depth = 10.0, opacity = 0.5 + 0.5 * water_fresnel;\n";
+        s += "        if (u.water_scene.x > 0.5) {\n";
+        s += "            vec2 uv = gl_FragCoord.xy * u.water_flow.zw;\n";
+        s += "            vec3 bed = water_world_at(uv, water_depth_at(uv));\n";
+        s += "            depth = film ? 0.02 + 0.12 * cover : v_water_pos.y - bed.y;\n";
+        s += "            vec2 bent = uv + water_n.xz * 0.03 * clamp(depth, 0.0, 1.0);\n";
+        s += "            vec3 bent_bed = water_world_at(bent, water_depth_at(bent));\n";
+        s += "            if (!film && bent_bed.y > v_water_pos.y) { bent = uv; bent_bed = bed; }\n";
+        s += "            vec3 bed_color = textureLod(scene_color, bent, 0.0).rgb;\n";
+        s += "            if (sea) bed_color *= 1.0 + 1.5 * water_caustic(bent_bed.xz, u.water_eye.w) *\n";
+        s += "                exp(-1.5 * depth) * u.water_sun_color.rgb * clamp(2.0 * u.water_sun.y, 0.0, 1.0);\n";
+        s += "            vec3 through = exp(-absorb * (film ? depth / max(water_v.y, 0.1) : distance(bent_bed, v_water_pos)));\n";
+        s += "            under = bed_color * through + body * (1.0 - through);\n";
+        s += "            float hit;\n";
+        s += "            vec3 traced = water_trace(v_water_pos, r, gl_FragCoord.xy, hit);\n";
+        s += "            mirror = mix(mirror, traced, hit);\n";
+        s += "            opacity = 1.0;\n";
+        s += "        }\n";
+        s += "        float reflectance = max(water_fresnel, sea ? 0.04 : 0.55);\n";
+        s += "        vec3 color = mix(under + body * water_scatter * 3.0, mirror, reflectance) + water_spec;\n";
+        s += "        float foam = film || u.water_sun.w > 3.5\n";
+        s += "            ? clamp(1.0 - cover / 0.3, 0.0, 1.0) * clamp(cover / 0.05, 0.0, 1.0) * clamp(0.3 + water_crest, 0.0, 1.0)\n";
+        s += "            : clamp(1.0 - depth / 0.06, 0.0, 1.0) * clamp(0.4 + water_crest, 0.0, 1.0);\n";
+        s += "        color = mix(color, dot(u.water_sky.rgb, vec3(0.333)) * 1.1 + 0.2 * u.water_sun_color.rgb, 0.8 * foam);\n";
+        s += "        float alpha = cover * max(opacity * clamp(depth / 0.02, 0.0, 1.0), 0.8 * foam);\n";
+        s += "        shaded = vec4(color * alpha, alpha);\n";
+        s += "    }\n";
+    }
     s += "    out_color = shaded;\n";
     s += "}\n";
 
@@ -2347,11 +2444,11 @@ ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dV
     if (program_count && fvf != 0x112u) return rememberShaderPair(presenter, shader_key, {});
 
     if (presenter->use_spirv) {
-        const std::string vs_source = buildGlslVertexShader(layout, fvf, program_count, program_tokens);
+        const std::string vs_source = buildGlslVertexShader(layout, fvf, program_count, program_tokens, presenter->simple_water);
         if (vs_source.empty()) return rememberShaderPair(presenter, shader_key, {});
         const std::vector<uint32_t> vs_spv = compileGlslToSpirv(vs_source, SDL_GPU_SHADERSTAGE_VERTEX);
         const std::vector<uint32_t> fs_spv = compileGlslToSpirv(
-            buildGlslFragmentShader(layout, fvf, program_count), SDL_GPU_SHADERSTAGE_FRAGMENT);
+            buildGlslFragmentShader(layout, fvf, program_count, presenter->simple_water), SDL_GPU_SHADERSTAGE_FRAGMENT);
         if (vs_spv.empty() || fs_spv.empty()) {
             std::fprintf(stderr, "[presenter] failed to compile GLSL->SPIR-V shader fvf=0x%08X\n", fvf);
             return rememberShaderPair(presenter, shader_key, {});
@@ -2376,7 +2473,7 @@ ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dV
         fs_info.entrypoint = "main";
         fs_info.format = SDL_GPU_SHADERFORMAT_SPIRV;
         fs_info.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
-        fs_info.num_samplers = 4;  // guest texture, mask, then modern water's scene color and depth
+        fs_info.num_samplers = presenter->simple_water ? 2 : 4;  // guest texture, mask, (and water scene color/depth when enabled)
         fs_info.num_uniform_buffers = 1;
         SDL_GPUShader *fs = SDL_CreateGPUShader(presenter->device, &fs_info);
 
@@ -2421,6 +2518,184 @@ ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dV
     return rememberShaderPair(presenter, shader_key, {vs, fs});
 }
 
+constexpr uint32_t kPipelineCacheMagic = 0x50545031u; // "PTP1"
+
+std::string pipelineCachePath()
+{
+    const char *dir = std::getenv("PROJECTTENSHIN_SHADER_CACHE");
+    if (!dir || dir[0] == '\0') return {};
+    return std::string(dir) + "/pipelines_v1.bin";
+}
+
+void appendPipelineCacheRecord(const PipelineKey &pkey, const uint32_t (*program_tokens)[4])
+{
+    const std::string path = pipelineCachePath();
+    if (path.empty()) return;
+    static std::mutex file_mutex;
+    std::lock_guard<std::mutex> lock(file_mutex);
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    if (!out) return;
+    const uint32_t magic = kPipelineCacheMagic;
+    out.write(reinterpret_cast<const char *>(&magic), sizeof(magic));
+    out.write(reinterpret_cast<const char *>(&pkey), sizeof(pkey));
+    if (pkey.program_count > 0u && program_tokens != nullptr) {
+        out.write(reinterpret_cast<const char *>(program_tokens),
+                  static_cast<std::streamsize>(pkey.program_count) * 4 * sizeof(uint32_t));
+    }
+}
+
+SDL_GPUGraphicsPipeline *createPipelineForKey(RecompD3dPresenter *presenter,
+                                              const PipelineKey &pkey,
+                                              const RecompD3dVertexLayout &layout,
+                                              const uint32_t (*program_tokens)[4],
+                                              bool record_on_disk)
+{
+    {
+        std::lock_guard<std::mutex> lock(presenter->pipeline_mutex);
+        auto it = presenter->pipelines.find(pkey);
+        if (it != presenter->pipelines.end()) {
+            return it->second;
+        }
+    }
+
+    ShaderPair shaders = getOrCreateShaderPair(presenter, layout, pkey.fvf, pkey.program_count,
+                                               pkey.program_count ? program_tokens : nullptr);
+    if (!shaders.vertex_shader || !shaders.fragment_shader) {
+        std::lock_guard<std::mutex> lock(presenter->pipeline_mutex);
+        presenter->pipelines.emplace(pkey, nullptr);
+        return nullptr;
+    }
+
+    SDL_GPUGraphicsPipelineCreateInfo pinfo{};
+    pinfo.vertex_shader = shaders.vertex_shader;
+    pinfo.fragment_shader = shaders.fragment_shader;
+    pinfo.primitive_type = pkey.primitive;
+    pinfo.multisample_state.sample_count = pkey.sample_count;
+    pinfo.multisample_state.enable_alpha_to_coverage = pkey.alpha_to_coverage;
+
+    pinfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    if (pkey.cull_mode == RECOMP_D3D_CULL_NONE) {
+        pinfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+        pinfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_CLOCKWISE;
+    } else if (pkey.cull_mode == RECOMP_D3D_CULL_CLOCKWISE) {
+        pinfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_BACK;
+        pinfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    } else {
+        pinfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_BACK;
+        pinfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_CLOCKWISE;
+    }
+
+    pinfo.depth_stencil_state.enable_depth_test = pkey.depth_test_enable;
+    pinfo.depth_stencil_state.enable_depth_write = pkey.depth_write_enable;
+    pinfo.depth_stencil_state.compare_op = hostCompareOp(pkey.depth_func);
+    pinfo.depth_stencil_state.enable_stencil_test = pkey.stencil_enable;
+    pinfo.depth_stencil_state.compare_mask = pkey.stencil_read_mask;
+    pinfo.depth_stencil_state.write_mask = pkey.stencil_write_mask;
+    pinfo.depth_stencil_state.front_stencil_state.fail_op = hostStencilOp(pkey.stencil_fail);
+    pinfo.depth_stencil_state.front_stencil_state.pass_op = hostStencilOp(pkey.stencil_pass);
+    pinfo.depth_stencil_state.front_stencil_state.depth_fail_op = hostStencilOp(pkey.stencil_zfail);
+    pinfo.depth_stencil_state.front_stencil_state.compare_op = hostCompareOp(pkey.stencil_func);
+    pinfo.depth_stencil_state.back_stencil_state = pinfo.depth_stencil_state.front_stencil_state;
+
+    SDL_GPUColorTargetDescription color_desc{};
+    color_desc.format = pkey.color_format;
+    color_desc.blend_state.enable_blend = pkey.blend_enable;
+    color_desc.blend_state.src_color_blendfactor = hostBlendFactor(pkey.src_factor, false);
+    color_desc.blend_state.dst_color_blendfactor = hostBlendFactor(pkey.dst_factor, false);
+    color_desc.blend_state.color_blend_op = hostBlendOp(pkey.blend_op);
+    color_desc.blend_state.src_alpha_blendfactor = hostBlendFactor(pkey.src_factor, true);
+    color_desc.blend_state.dst_alpha_blendfactor = hostBlendFactor(pkey.dst_factor, true);
+    color_desc.blend_state.alpha_blend_op = hostBlendOp(pkey.blend_op);
+    color_desc.blend_state.color_write_mask = pkey.color_write_mask;
+    color_desc.blend_state.enable_color_write_mask = true;
+
+    pinfo.target_info.color_target_descriptions = &color_desc;
+    pinfo.target_info.num_color_targets = pkey.color_format != SDL_GPU_TEXTUREFORMAT_INVALID ? 1 : 0;
+    pinfo.target_info.depth_stencil_format = pkey.depth_format;
+    pinfo.target_info.has_depth_stencil_target = (pkey.depth_format != SDL_GPU_TEXTUREFORMAT_INVALID);
+
+    SDL_GPUVertexBufferDescription vb_desc{};
+    vb_desc.slot = 0;
+    vb_desc.pitch = pkey.vertex_stride;
+    vb_desc.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+
+    SDL_GPUVertexAttribute attributes[8]{};
+    Uint32 attr_count = 0;
+
+    attributes[attr_count].location = 0;
+    attributes[attr_count].buffer_slot = 0;
+    attributes[attr_count].format = layout.pretransformed ? SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4 : SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+    attributes[attr_count].offset = layout.position_offset;
+    ++attr_count;
+
+    if (layout.blend_weight_count != 0u) {
+        attributes[attr_count].location = 1;
+        attributes[attr_count].buffer_slot = 0;
+        attributes[attr_count].format = (layout.blend_weight_count == 1u) ? SDL_GPU_VERTEXELEMENTFORMAT_FLOAT :
+            ((layout.blend_weight_count == 2u) ? SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2 : SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3);
+        attributes[attr_count].offset = 12u;
+        ++attr_count;
+    }
+
+    if (layout.normal_offset != RECOMP_D3D_FVF_ABSENT) {
+        attributes[attr_count].location = 2;
+        attributes[attr_count].buffer_slot = 0;
+        attributes[attr_count].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+        attributes[attr_count].offset = layout.normal_offset;
+        ++attr_count;
+    }
+
+    if (layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT) {
+        attributes[attr_count].location = 3;
+        attributes[attr_count].buffer_slot = 0;
+        attributes[attr_count].format = SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM;
+        attributes[attr_count].offset = layout.diffuse_offset;
+        ++attr_count;
+    }
+
+    if (layout.texcoord_offset != RECOMP_D3D_FVF_ABSENT) {
+        const uint32_t tc_count = (layout.texcoord_count == 4u) ? 4u : ((layout.texcoord_count == 2u) ? 2u : 1u);
+        for (uint32_t i = 0u; i < tc_count; ++i) {
+            attributes[attr_count].location = 4u + i;
+            attributes[attr_count].buffer_slot = 0;
+            attributes[attr_count].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
+            attributes[attr_count].offset = layout.texcoord_offset + i * 8u;
+            ++attr_count;
+        }
+    }
+
+    pinfo.vertex_input_state.vertex_buffer_descriptions = &vb_desc;
+    pinfo.vertex_input_state.num_vertex_buffers = 1;
+    pinfo.vertex_input_state.vertex_attributes = attributes;
+    pinfo.vertex_input_state.num_vertex_attributes = attr_count;
+
+    SDL_GPUGraphicsPipeline *pipe = SDL_CreateGPUGraphicsPipeline(presenter->device, &pinfo);
+    if (!pipe) {
+        std::fprintf(stderr, "[presenter] failed to create pipeline fvf=0x%08X: %s\n", pkey.fvf, SDL_GetError());
+        std::lock_guard<std::mutex> lock(presenter->pipeline_mutex);
+        presenter->pipelines.emplace(pkey, nullptr);
+        return nullptr;
+    }
+
+    SDL_GPUGraphicsPipeline *result = pipe;
+    bool inserted_new = false;
+    {
+        std::lock_guard<std::mutex> lock(presenter->pipeline_mutex);
+        const auto [it, inserted] = presenter->pipelines.emplace(pkey, pipe);
+        if (!inserted) {
+            SDL_ReleaseGPUGraphicsPipeline(presenter->device, pipe);
+            result = it->second;
+        } else {
+            inserted_new = true;
+            if (!precompiling) ++presenter->second_pipes;
+        }
+    }
+    if (inserted_new && record_on_disk) {
+        appendPipelineCacheRecord(pkey, program_tokens);
+    }
+    return result;
+}
+
 void precompileBootShaders(RecompD3dPresenter *p)
 {
     precompiling = true;
@@ -2430,6 +2705,38 @@ void precompileBootShaders(RecompD3dPresenter *p)
         if (!recomp_d3d_fvf_layout(fvf, &layout)) continue;
         getOrCreateShaderPair(p, layout, fvf, 0u, nullptr);
     }
+    // Pre-warm all previously recorded Vulkan graphics pipelines on the background thread
+    // so 3D fights hit zero synchronous vkCreateGraphicsPipelines stalls.
+    const std::string path = pipelineCachePath();
+    if (path.empty()) return;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return;
+    uint32_t prewarmed = 0u;
+    std::vector<uint32_t> token_buf;
+    while (!p->precompile_stop.load()) {
+        uint32_t magic = 0u;
+        PipelineKey pkey{};
+        if (!in.read(reinterpret_cast<char *>(&magic), sizeof(magic))) break;
+        if (magic != kPipelineCacheMagic) break;
+        if (!in.read(reinterpret_cast<char *>(&pkey), sizeof(pkey))) break;
+        if (pkey.program_count > 136u) break;
+        const uint32_t (*tokens)[4] = nullptr;
+        if (pkey.program_count > 0u) {
+            token_buf.resize(static_cast<size_t>(pkey.program_count) * 4u);
+            if (!in.read(reinterpret_cast<char *>(token_buf.data()),
+                         static_cast<std::streamsize>(token_buf.size() * sizeof(uint32_t)))) break;
+            tokens = reinterpret_cast<const uint32_t (*)[4]>(token_buf.data());
+        }
+        RecompD3dVertexLayout layout{};
+        if (!recomp_d3d_fvf_layout(pkey.fvf, &layout)) continue;
+        if (createPipelineForKey(p, pkey, layout, tokens, false) != nullptr) {
+            ++prewarmed;
+        }
+    }
+#ifdef __ANDROID__
+    __android_log_print(ANDROID_LOG_INFO, "ProjectTenshinPerf",
+                        "Background pipeline prewarm complete: %u pipelines ready", prewarmed);
+#endif
 }
 
 /* The D3D11 presenter's gamma pass: each channel indexes its own ramp. */
@@ -2599,143 +2906,12 @@ SDL_GPUGraphicsPipeline *getOrCreatePipeline(RecompD3dPresenter *presenter,
         return presenter->last_pipeline;
     }
 
-    auto it = presenter->pipelines.find(pkey);
-    if (it != presenter->pipelines.end()) {
+    SDL_GPUGraphicsPipeline *pipe = createPipelineForKey(
+        presenter, pkey, layout, draw.program_count ? draw.program : nullptr, true);
+    if (pipe) {
         presenter->last_pkey = pkey;
-        presenter->last_pipeline = it->second;
-        return it->second;
+        presenter->last_pipeline = pipe;
     }
-
-    ShaderPair shaders = getOrCreateShaderPair(presenter, layout, draw.fvf, draw.program_count,
-                                               draw.program_count ? draw.program : nullptr);
-    if (!shaders.vertex_shader || !shaders.fragment_shader) {
-        presenter->pipelines[pkey] = nullptr;  // like D3D11, do not retry a failed draw state
-        return nullptr;
-    }
-
-    SDL_GPUGraphicsPipelineCreateInfo pinfo{};
-    pinfo.vertex_shader = shaders.vertex_shader;
-    pinfo.fragment_shader = shaders.fragment_shader;
-    pinfo.primitive_type = primitive;
-    pinfo.multisample_state.sample_count = sample_count;
-    pinfo.multisample_state.enable_alpha_to_coverage = pkey.alpha_to_coverage;
-
-    // Rasterizer state
-    pinfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-    if (draw.cull_mode == RECOMP_D3D_CULL_NONE) {
-        pinfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
-        pinfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_CLOCKWISE;
-    } else if (draw.cull_mode == RECOMP_D3D_CULL_CLOCKWISE) {
-        pinfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_BACK;
-        pinfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
-    } else {
-        pinfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_BACK;
-        pinfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_CLOCKWISE;
-    }
-
-    // Depth-stencil state
-    pinfo.depth_stencil_state.enable_depth_test = pkey.depth_test_enable;
-    pinfo.depth_stencil_state.enable_depth_write = pkey.depth_write_enable;
-    pinfo.depth_stencil_state.compare_op = hostCompareOp(pkey.depth_func);
-    pinfo.depth_stencil_state.enable_stencil_test = pkey.stencil_enable;
-    pinfo.depth_stencil_state.compare_mask = pkey.stencil_read_mask;
-    pinfo.depth_stencil_state.write_mask = pkey.stencil_write_mask;
-    pinfo.depth_stencil_state.front_stencil_state.fail_op = hostStencilOp(pkey.stencil_fail);
-    pinfo.depth_stencil_state.front_stencil_state.pass_op = hostStencilOp(pkey.stencil_pass);
-    pinfo.depth_stencil_state.front_stencil_state.depth_fail_op = hostStencilOp(pkey.stencil_zfail);
-    pinfo.depth_stencil_state.front_stencil_state.compare_op = hostCompareOp(pkey.stencil_func);
-    pinfo.depth_stencil_state.back_stencil_state = pinfo.depth_stencil_state.front_stencil_state;
-
-    // Target info & blend
-    SDL_GPUColorTargetDescription color_desc{};
-    color_desc.format = color_fmt;
-    color_desc.blend_state.enable_blend = pkey.blend_enable;
-    color_desc.blend_state.src_color_blendfactor = hostBlendFactor(pkey.src_factor, false);
-    color_desc.blend_state.dst_color_blendfactor = hostBlendFactor(pkey.dst_factor, false);
-    color_desc.blend_state.color_blend_op = hostBlendOp(pkey.blend_op);
-    color_desc.blend_state.src_alpha_blendfactor = hostBlendFactor(pkey.src_factor, true);
-    color_desc.blend_state.dst_alpha_blendfactor = hostBlendFactor(pkey.dst_factor, true);
-    color_desc.blend_state.alpha_blend_op = hostBlendOp(pkey.blend_op);
-    color_desc.blend_state.color_write_mask = pkey.color_write_mask;
-    color_desc.blend_state.enable_color_write_mask = true;
-
-    pinfo.target_info.color_target_descriptions = &color_desc;
-    // Modern water's depth pass has no color target.
-    pinfo.target_info.num_color_targets = color_fmt != SDL_GPU_TEXTUREFORMAT_INVALID ? 1 : 0;
-    pinfo.target_info.depth_stencil_format = depth_fmt;
-    pinfo.target_info.has_depth_stencil_target = (depth_fmt != SDL_GPU_TEXTUREFORMAT_INVALID);
-
-    // Vertex input layout
-    SDL_GPUVertexBufferDescription vb_desc{};
-    vb_desc.slot = 0;
-    vb_desc.pitch = draw.vertex_stride;
-    vb_desc.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
-
-    SDL_GPUVertexAttribute attributes[8]{};
-    Uint32 attr_count = 0;
-
-    // Position (attr 0)
-    attributes[attr_count].location = 0;
-    attributes[attr_count].buffer_slot = 0;
-    attributes[attr_count].format = layout.pretransformed ? SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4 : SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
-    attributes[attr_count].offset = layout.position_offset;
-    ++attr_count;
-
-    // Weights (attr 1)
-    if (layout.blend_weight_count != 0u) {
-        attributes[attr_count].location = 1;
-        attributes[attr_count].buffer_slot = 0;
-        attributes[attr_count].format = (layout.blend_weight_count == 1u) ? SDL_GPU_VERTEXELEMENTFORMAT_FLOAT :
-            ((layout.blend_weight_count == 2u) ? SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2 : SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3);
-        attributes[attr_count].offset = 12u;
-        ++attr_count;
-    }
-
-    // Normal (attr 2)
-    if (layout.normal_offset != RECOMP_D3D_FVF_ABSENT) {
-        attributes[attr_count].location = 2;
-        attributes[attr_count].buffer_slot = 0;
-        attributes[attr_count].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
-        attributes[attr_count].offset = layout.normal_offset;
-        ++attr_count;
-    }
-
-    // Diffuse (attr 3)
-    if (layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT) {
-        attributes[attr_count].location = 3;
-        attributes[attr_count].buffer_slot = 0;
-        attributes[attr_count].format = SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM;
-        attributes[attr_count].offset = layout.diffuse_offset;
-        ++attr_count;
-    }
-
-    // Texcoords (attr 4..7)
-    if (layout.texcoord_offset != RECOMP_D3D_FVF_ABSENT) {
-        const uint32_t tc_count = (layout.texcoord_count == 4u) ? 4u : ((layout.texcoord_count == 2u) ? 2u : 1u);
-        for (uint32_t i = 0u; i < tc_count; ++i) {
-            attributes[attr_count].location = 4u + i;
-            attributes[attr_count].buffer_slot = 0;
-            attributes[attr_count].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
-            attributes[attr_count].offset = layout.texcoord_offset + i * 8u;
-            ++attr_count;
-        }
-    }
-
-    pinfo.vertex_input_state.vertex_buffer_descriptions = &vb_desc;
-    pinfo.vertex_input_state.num_vertex_buffers = 1;
-    pinfo.vertex_input_state.vertex_attributes = attributes;
-    pinfo.vertex_input_state.num_vertex_attributes = attr_count;
-
-    SDL_GPUGraphicsPipeline *pipe = SDL_CreateGPUGraphicsPipeline(presenter->device, &pinfo);
-    if (!pipe) {
-        std::fprintf(stderr, "[presenter] failed to create pipeline fvf=0x%08X: %s\n", draw.fvf, SDL_GetError());
-        presenter->pipelines[pkey] = nullptr;
-        return nullptr;
-    }
-
-    presenter->pipelines[pkey] = pipe;
-    presenter->last_pkey = pkey;
-    presenter->last_pipeline = pipe;
     return pipe;
 }
 
@@ -2746,6 +2922,8 @@ void flushSegment(RecompD3dPresenter *presenter)
         releaseRetiredTextures(presenter);
         return;
     }
+    const auto flush_t0 = std::chrono::steady_clock::now();
+    ++presenter->second_flushes;
 
     const uint32_t seg_v_bytes = static_cast<uint32_t>(seg.vertex_data.size());
     const uint32_t seg_i_bytes = static_cast<uint32_t>(seg.index_data.size());
@@ -2883,13 +3061,21 @@ void flushSegment(RecompD3dPresenter *presenter)
             SDL_GPUTexture *t1 = q.mask_texture ? q.mask_texture : presenter->dummy_texture;
             if (t0 != last_t0 || q.sampler0 != last_s0 || t1 != last_t1 || q.sampler1 != last_s1 ||
                 static_cast<int>(q.water_scene) != last_water) {
-                SDL_GPUTextureSamplerBinding samplers[4] = {
-                    {t0, q.sampler0},
-                    {t1, q.sampler1},
-                    {q.water_scene ? presenter->water_color : presenter->dummy_texture, presenter->filter_sampler},
-                    {q.water_scene ? presenter->water_depth : presenter->dummy_texture, presenter->point_sampler}
-                };
-                SDL_BindGPUFragmentSamplers(rpass, 0, samplers, 4);
+                if (presenter->simple_water) {
+                    SDL_GPUTextureSamplerBinding samplers[2] = {
+                        {t0, q.sampler0},
+                        {t1, q.sampler1},
+                    };
+                    SDL_BindGPUFragmentSamplers(rpass, 0, samplers, 2);
+                } else {
+                    SDL_GPUTextureSamplerBinding samplers[4] = {
+                        {t0, q.sampler0},
+                        {t1, q.sampler1},
+                        {q.water_scene ? presenter->water_color : presenter->dummy_texture, presenter->filter_sampler},
+                        {q.water_scene ? presenter->water_depth : presenter->dummy_texture, presenter->point_sampler}
+                    };
+                    SDL_BindGPUFragmentSamplers(rpass, 0, samplers, 4);
+                }
                 last_t0 = t0;
                 last_s0 = q.sampler0;
                 last_t1 = t1;
@@ -2975,6 +3161,8 @@ void flushSegment(RecompD3dPresenter *presenter)
     seg.uniform_data.clear();
     seg.water_depth_pending = false;
     releaseRetiredTextures(presenter);
+    presenter->second_flush_ms += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - flush_t0).count();
 }
 
 struct MainTextures {
@@ -3039,9 +3227,15 @@ bool createMainTextures(SDL_GPUDevice *device, uint32_t main_w, uint32_t main_h,
     SDL_GPUTextureCreateInfo copy_info{};
     copy_info.type = SDL_GPU_TEXTURETYPE_2D;
     copy_info.format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
-    /* An upscaled copy keeps mips so a guest downsample (the 256x256
-       depth-of-field source) averages its footprint like the Xbox did. */
+    /* An upscaled copy keeps mips on desktop so a guest downsample averages its
+       footprint like the Xbox did. On Android TBDR (Adreno), skip the 11-level
+       per-frame mipmap blit chain to save 11-22 full-screen render passes/frame. */
+#ifdef __ANDROID__
+    (void)mips;
+    const uint32_t copy_levels = 1u;
+#else
     const uint32_t copy_levels = mips ? mipLevels(main_w, main_h) : 1u;
+#endif
     copy_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER |
         (copy_levels > 1u ? SDL_GPU_TEXTUREUSAGE_COLOR_TARGET : 0u);
     copy_info.width = main_w;
@@ -3312,6 +3506,9 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     }
     SDL_SetGPUSwapchainParameters(
         device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, present_mode);
+#ifdef __ANDROID__
+    SDL_SetGPUAllowedFramesInFlight(device, 3);
+#endif
 
     // Select depth-stencil format. On Qualcomm Adreno (Freedreno/Turnip),
     // D24_UNORM_S8_UINT matches the Xbox NV2A natively and runs on Adreno's
@@ -3659,8 +3856,12 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         }
         SDL_GPUTexture *swapchain_tex = nullptr;
         Uint32 swap_w = 0, swap_h = 0;
-        if (SDL_WaitAndAcquireGPUSwapchainTexture(
-                cmdbuf, presenter->window, &swapchain_tex, &swap_w, &swap_h)) {
+        const auto swap_t0 = std::chrono::steady_clock::now();
+        const bool got_swapchain = SDL_WaitAndAcquireGPUSwapchainTexture(
+                cmdbuf, presenter->window, &swapchain_tex, &swap_w, &swap_h);
+        presenter->second_swap_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - swap_t0).count();
+        if (got_swapchain) {
             if (swapchain_tex && swap_w > 0 && swap_h > 0) {
                 SDL_GPUBlitInfo blit{};
                 blit.destination.texture = swapchain_tex;
@@ -3769,13 +3970,20 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         } else if (recomp_screenshot_take_request()) {
             saveScreenshot(presenter, cmdbuf, shown);
         } else {
+            const auto sub_t0 = std::chrono::steady_clock::now();
             SDL_SubmitGPUCommandBuffer(cmdbuf);
+            presenter->second_submit_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - sub_t0).count();
         }
         presenter->current_command_buffer = nullptr;
         ++presenter->present_count;
         presenter->water_depth_live = false;
 
+#ifdef __ANDROID__
+        reportPerformance(presenter);
+#else
         if (presenter->performance_counter) reportPerformance(presenter);
+#endif
 
         return RECOMP_D3D_PRESENTER_OK;
     }
@@ -4328,6 +4536,7 @@ RecompD3dPresenterError recomp_d3d_presenter_destroy(
     if (p->draw_index_buffer) SDL_ReleaseGPUBuffer(p->device, p->draw_index_buffer);
     if (p->draw_vertex_transfer) SDL_ReleaseGPUTransferBuffer(p->device, p->draw_vertex_transfer);
     if (p->draw_index_transfer) SDL_ReleaseGPUTransferBuffer(p->device, p->draw_index_transfer);
+    if (p->tex_upload_transfer) SDL_ReleaseGPUTransferBuffer(p->device, p->tex_upload_transfer);
     p->draw_vertex_used = 0u;
     p->draw_index_used = 0u;
 

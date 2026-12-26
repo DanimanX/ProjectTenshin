@@ -325,14 +325,156 @@ void TouchPad::render(SDL_Renderer *ren, int ow, int oh, uint32_t active_bits, b
 #include "imgui.h"
 #include "input_host_win32.h"
 #include "input_pulse_source.h"
+#include "stop_report.h"
+
+#include <cfloat>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 namespace {
 
 projecttenshin::android::TouchPad g_live_touch_pad;
-bool g_live_touch_visible = true;
+// 0 = AUTO (hide automatically when physical gamepad connected), 1 = ON, 2 = OFF
+int g_touch_mode = 0;
+bool g_in_game_menu_open = false;
 uint32_t g_live_touch_mask = 0u;
 float g_live_stick_x = 0.0f;
 float g_live_stick_y = 0.0f;
+int g_menu_pressed_idx = -1;
+
+struct MenuRect {
+    float x = 0.0f;
+    float y = 0.0f;
+    float w = 0.0f;
+    float h = 0.0f;
+    bool contains(float px, float py) const {
+        return px >= x && px <= x + w && py >= y && py <= y + h;
+    }
+};
+
+constexpr int kMenuItemCount = 7;
+
+struct MenuLayout {
+    MenuRect panel;
+    MenuRect header;
+    MenuRect items[kMenuItemCount];
+    float font_title = 28.0f;
+    float font_item = 22.0f;
+    float radius = 12.0f;
+};
+
+MenuLayout compute_menu_layout(float width, float height)
+{
+    MenuLayout M{};
+    const float unit = std::min(height, width * 0.65f);
+    const float mw = std::clamp(width * 0.72f, std::min(width * 0.92f, 420.0f), width * 0.86f);
+    const float mh = std::clamp(height * 0.84f, std::min(height * 0.92f, 360.0f), height * 0.90f);
+    M.panel = {(width - mw) * 0.5f, (height - mh) * 0.5f, mw, mh};
+    M.radius = std::max(8.0f, unit * 0.014f);
+
+    const float pad_x = mw * 0.055f;
+    const float pad_y = mh * 0.045f;
+    const float header_h = mh * 0.115f;
+    M.header = {M.panel.x + pad_x, M.panel.y + pad_y, mw - pad_x * 2.0f, header_h};
+
+    const float list_top = M.header.y + M.header.h + mh * 0.025f;
+    const float list_bottom = M.panel.y + M.panel.h - pad_y;
+    const float avail_h = std::max(100.0f, list_bottom - list_top);
+    const float gap = avail_h * 0.024f;
+    const float item_h = (avail_h - gap * static_cast<float>(kMenuItemCount - 1)) /
+                         static_cast<float>(kMenuItemCount);
+
+    for (int i = 0; i < kMenuItemCount; ++i) {
+        M.items[i] = {
+            M.panel.x + pad_x,
+            list_top + static_cast<float>(i) * (item_h + gap),
+            mw - pad_x * 2.0f,
+            item_h
+        };
+    }
+
+    M.font_title = std::clamp(header_h * 0.48f, 18.0f, 64.0f);
+    M.font_item  = std::clamp(item_h * 0.42f, 15.0f, 52.0f);
+    return M;
+}
+
+struct InGameSettings {
+    bool loaded = false;
+    int scale = 2;
+    int msaa = 1;
+    std::string screen = "16:9";
+    bool simple_water = true;
+    int volume = 100;
+};
+InGameSettings g_menu_cfg;
+
+std::string settings_file_path()
+{
+#ifdef __ANDROID__
+    if (const char *ext = SDL_GetAndroidExternalStoragePath()) {
+        if (ext[0] != '\0') return std::string(ext) + "/launcher.json";
+    }
+    if (const char *intl = SDL_GetAndroidInternalStoragePath()) {
+        if (intl[0] != '\0') return std::string(intl) + "/launcher.json";
+    }
+#endif
+    return "./launcher.json";
+}
+
+void ensure_menu_settings_loaded()
+{
+    if (g_menu_cfg.loaded) return;
+    g_menu_cfg.loaded = true;
+    if (const char *v = std::getenv("RECOMP_D3D_SCALE")) g_menu_cfg.scale = std::clamp(std::atoi(v), 1, 2);
+    if (const char *v = std::getenv("RECOMP_D3D_MSAA")) g_menu_cfg.msaa = std::atoi(v) >= 2 ? 2 : 1;
+    if (const char *v = std::getenv("RECOMP_D3D_WIDESCREEN")) g_menu_cfg.screen = v;
+    if (const char *v = std::getenv("RECOMP_VK_SIMPLE_WATER")) g_menu_cfg.simple_water = std::strcmp(v, "1") == 0;
+    if (const char *v = std::getenv("RECOMP_AUDIO_VOLUME")) g_menu_cfg.volume = std::clamp(std::atoi(v), 0, 100);
+}
+
+void save_menu_settings()
+{
+    std::ofstream out(settings_file_path(), std::ios::trunc);
+    if (!out) return;
+    out << "{\n"
+        << "  \"scale\": " << g_menu_cfg.scale << ",\n"
+        << "  \"msaa\": " << g_menu_cfg.msaa << ",\n"
+        << "  \"screen\": \"" << g_menu_cfg.screen << "\",\n"
+        << "  \"depth\": \"d24s8\",\n"
+        << "  \"simple_water\": " << (g_menu_cfg.simple_water ? "true" : "false") << ",\n"
+        << "  \"volume\": " << g_menu_cfg.volume << ",\n"
+        << "  \"pin_perf\": true,\n"
+        << "  \"touch_overlay\": " << (g_touch_mode != 2 ? "true" : "false") << "\n"
+        << "}\n";
+}
+
+bool physical_gamepad_connected()
+{
+    const bool connected = recomp_input_host_has_physical_gamepad() || SDL_HasGamepad();
+#ifdef __ANDROID__
+    static int last_state = -1;
+    if (last_state != (connected ? 1 : 0)) {
+        last_state = connected ? 1 : 0;
+        __android_log_print(ANDROID_LOG_INFO, "ProjectTenshin",
+                            "Physical gamepad state changed: connected=%d (touch_mode=%d)",
+                            last_state, g_touch_mode);
+    }
+#endif
+    return connected;
+}
+
+bool effective_touch_visible()
+{
+    if (g_touch_mode == 1) return true;
+    if (g_touch_mode == 2) return false;
+    // AUTO: hide 100% of touch controls whenever a physical Bluetooth/USB gamepad is connected.
+    return !physical_gamepad_connected();
+}
 
 void publish_touch_to_input_host(uint32_t mask, float sx, float sy)
 {
@@ -363,19 +505,129 @@ void publish_touch_to_input_host(uint32_t mask, float sx, float sy)
     recomp_input_host_set_touch_state(buttons, analog, clamp_axis(sx), clamp_axis(-sy));
 }
 
+void execute_menu_action(int idx)
+{
+    ensure_menu_settings_loaded();
+    switch (idx) {
+    case 0: // Resume Game
+        g_in_game_menu_open = false;
+        g_menu_pressed_idx = -1;
+        break;
+    case 1: // Touch Controls mode
+        g_touch_mode = (g_touch_mode + 1) % 3;
+        save_menu_settings();
+        break;
+    case 2: // Resolution Scale
+        g_menu_cfg.scale = (g_menu_cfg.scale == 1) ? 2 : 1;
+        save_menu_settings();
+        break;
+    case 3: // Aspect Ratio
+        g_menu_cfg.screen = (g_menu_cfg.screen == "16:9") ? "4:3" : "16:9";
+        save_menu_settings();
+        break;
+    case 4: // Adreno Simple Water
+        g_menu_cfg.simple_water = !g_menu_cfg.simple_water;
+        save_menu_settings();
+        break;
+    case 5: // Audio Volume
+        g_menu_cfg.volume = (g_menu_cfg.volume + 25) % 125;
+        save_menu_settings();
+        break;
+    case 6: // Quit Game
+        g_in_game_menu_open = false;
+        g_menu_pressed_idx = -1;
+        recomp_stop(0, "android-menu-quit");
+        break;
+    default:
+        break;
+    }
+}
+
+int hit_test_menu_item(const MenuLayout &M, float px, float py)
+{
+    for (int i = 0; i < kMenuItemCount; ++i) {
+        if (M.items[i].contains(px, py)) return i;
+    }
+    return -1;
+}
+
 } // namespace
 
 extern "C" void recomp_android_touch_handle_event(const SDL_Event *event, int width, int height)
 {
     if (!event || width <= 0 || height <= 0) return;
-    auto ev = g_live_touch_pad.handle_event(*event, width, height, g_live_touch_visible, false);
-    if (ev.open_menu) {
-        g_live_touch_visible = !g_live_touch_visible;
-        if (!g_live_touch_visible) {
-            g_live_touch_pad.clear();
+
+    const float px = event->tfinger.x * static_cast<float>(width);
+    const float py = event->tfinger.y * static_cast<float>(height);
+
+    if (g_in_game_menu_open) {
+        const MenuLayout M = compute_menu_layout(static_cast<float>(width), static_cast<float>(height));
+        if (event->type == SDL_EVENT_FINGER_DOWN) {
+            if (!M.panel.contains(px, py)) {
+                // Tapping outside the modal closes the menu cleanly.
+                g_in_game_menu_open = false;
+                g_menu_pressed_idx = -1;
+            } else {
+                g_menu_pressed_idx = hit_test_menu_item(M, px, py);
+            }
+        } else if (event->type == SDL_EVENT_FINGER_MOTION) {
+            if (g_menu_pressed_idx >= 0) {
+                g_menu_pressed_idx = hit_test_menu_item(M, px, py);
+            }
+        } else if (event->type == SDL_EVENT_FINGER_UP) {
+            const int hit = hit_test_menu_item(M, px, py);
+            const int target = (hit >= 0) ? hit : g_menu_pressed_idx;
+            g_menu_pressed_idx = -1;
+            if (target >= 0 && hit == target) {
+                execute_menu_action(target);
+            }
+        } else if (event->type == SDL_EVENT_FINGER_CANCELED) {
+            g_menu_pressed_idx = -1;
         }
+        g_live_touch_pad.clear();
+        g_live_touch_mask = 0u;
+        g_live_stick_x = 0.0f;
+        g_live_stick_y = 0.0f;
+        publish_touch_to_input_host(0u, 0.0f, 0.0f);
+        return;
     }
-    g_live_touch_mask = g_live_touch_pad.active_mask(width, height, g_live_touch_visible);
+
+    const bool vis = effective_touch_visible();
+    if (!vis) {
+        // When touch controls are auto-hidden (gamepad connected) or OFF,
+        // tapping the top-center zone OR a 2-finger tap anywhere opens the In-Game Menu.
+        if (event->type == SDL_EVENT_FINGER_DOWN) {
+            const auto L = projecttenshin::android::TouchPad::compute_layout(width, height);
+            const auto &m = L.pills[6];
+            if (px >= m.x - m.h * 0.6f && px <= m.x + m.w + m.h * 0.6f &&
+                py >= 0.0f && py <= m.y + m.h + m.h * 0.8f) {
+                g_in_game_menu_open = true;
+                g_menu_pressed_idx = -1;
+                g_live_touch_pad.clear();
+            }
+        }
+        if (!g_in_game_menu_open) {
+            auto ev = g_live_touch_pad.handle_event(*event, width, height, false, false);
+            if (ev.open_menu) {
+                g_in_game_menu_open = true;
+                g_menu_pressed_idx = -1;
+            }
+        }
+        g_live_touch_mask = 0u;
+        publish_touch_to_input_host(0u, 0.0f, 0.0f);
+        return;
+    }
+
+    auto ev = g_live_touch_pad.handle_event(*event, width, height, true, false);
+    if (ev.open_menu) {
+        g_in_game_menu_open = true;
+        g_menu_pressed_idx = -1;
+        g_live_touch_pad.clear();
+        g_live_touch_mask = 0u;
+        publish_touch_to_input_host(0u, 0.0f, 0.0f);
+        return;
+    }
+    g_live_touch_mask = g_live_touch_pad.active_mask(width, height, true);
     g_live_stick_x = g_live_touch_pad.stick_x();
     g_live_stick_y = g_live_touch_pad.stick_y();
     publish_touch_to_input_host(g_live_touch_mask, g_live_stick_x, g_live_stick_y);
@@ -383,70 +635,163 @@ extern "C" void recomp_android_touch_handle_event(const SDL_Event *event, int wi
 
 extern "C" bool recomp_android_touch_visible(void)
 {
-    return g_live_touch_visible;
+    if (!effective_touch_visible() && g_live_touch_mask != 0u) {
+        g_live_touch_pad.clear();
+        g_live_touch_mask = 0u;
+        publish_touch_to_input_host(0u, 0.0f, 0.0f);
+    }
+    // Hide 100% of touch UI (including MENU pill) when a physical gamepad is connected
+    // or Touch Controls are set to OFF, unless the In-Game Menu itself is open.
+    return effective_touch_visible() || g_in_game_menu_open;
 }
 
 extern "C" void recomp_android_touch_draw_imgui(float width, float height)
 {
-    if (!g_live_touch_visible || width <= 0.0f || height <= 0.0f) return;
+    if (width <= 0.0f || height <= 0.0f) return;
     using namespace projecttenshin::android;
+
     ImDrawList *dl = ImGui::GetForegroundDrawList();
     if (!dl) return;
+    ImFont *font = ImGui::GetFont();
+    const bool vis = effective_touch_visible();
+    const TouchPad::Layout L = TouchPad::compute_layout(
+        static_cast<int>(width), static_cast<int>(height));
 
-    const float u = std::min(width, height);
-    const float dpad_r = u * 0.165f;
-    const float dpad_cx = width * 0.135f;
-    const float dpad_cy = height * 0.72f;
+    if (!g_in_game_menu_open) {
+        if (vis) {
+            // Left circular rolling D-pad / analog stick
+            dl->AddCircleFilled(ImVec2(L.dpad_cx, L.dpad_cy), L.dpad_r,
+                                IM_COL32(14, 14, 22, 105), 36);
+            dl->AddCircle(ImVec2(L.dpad_cx, L.dpad_cy), L.dpad_r,
+                          IM_COL32(232, 191, 138, 175), 36, 2.5f);
+            const float nub_x = L.dpad_cx + g_live_stick_x * L.dpad_r * 0.45f;
+            const float nub_y = L.dpad_cy + g_live_stick_y * L.dpad_r * 0.45f;
+            const bool dpad_on = (g_live_touch_mask & (XT_UP | XT_DOWN | XT_LEFT | XT_RIGHT)) != 0u;
+            dl->AddCircleFilled(ImVec2(nub_x, nub_y), L.dpad_r * 0.34f,
+                                dpad_on ? IM_COL32(241, 197, 143, 210)
+                                        : IM_COL32(195, 185, 175, 150), 28);
 
-    dl->AddCircleFilled(ImVec2(dpad_cx, dpad_cy), dpad_r, IM_COL32(14, 14, 22, 105), 36);
-    dl->AddCircle(ImVec2(dpad_cx, dpad_cy), dpad_r, IM_COL32(232, 191, 138, 175), 36, 2.5f);
-    const float nub_x = dpad_cx + g_live_stick_x * dpad_r * 0.45f;
-    const float nub_y = dpad_cy + g_live_stick_y * dpad_r * 0.45f;
-    const bool dpad_on = (g_live_touch_mask & (XT_UP | XT_DOWN | XT_LEFT | XT_RIGHT)) != 0u;
-    dl->AddCircleFilled(ImVec2(nub_x, nub_y), dpad_r * 0.34f,
-                        dpad_on ? IM_COL32(241, 197, 143, 210) : IM_COL32(195, 185, 175, 150), 28);
+            // Right Xbox / DOA3 4-face diamond
+            const float face_font_sz = std::clamp(L.face[0].r * 0.56f, 16.0f, 52.0f);
+            for (const auto &b : L.face) {
+                const bool on = (g_live_touch_mask & b.bit) != 0u;
+                const ImU32 fill = IM_COL32(b.cr, b.cg, b.cb, on ? 210 : 78);
+                const ImU32 ring = IM_COL32(b.cr, b.cg, b.cb, on ? 255 : 220);
+                dl->AddCircleFilled(ImVec2(b.cx, b.cy), b.r, fill, 28);
+                dl->AddCircle(ImVec2(b.cx, b.cy), b.r, ring, 28, 2.5f);
+                const ImVec2 ts = font->CalcTextSizeA(face_font_sz, FLT_MAX, 0.0f, b.label);
+                dl->AddText(font, face_font_sz,
+                            ImVec2(b.cx - ts.x * 0.5f, b.cy - ts.y * 0.5f),
+                            IM_COL32(255, 255, 255, 245), b.label);
+            }
 
-    const float btn_r = u * 0.068f;
-    const float spread = btn_r * 1.95f;
-    const float fcx = width * 0.855f;
-    const float fcy = height * 0.71f;
-    struct Btn { uint32_t bit; const char *lbl; float x, y; ImU32 fill, ring; };
-    const Btn face[4] = {
-        {XT_A, "A", fcx, fcy + spread, IM_COL32(46, 176, 86, 85),  IM_COL32(46, 176, 86, 220)},
-        {XT_B, "B", fcx + spread, fcy, IM_COL32(204, 58, 66, 85),  IM_COL32(204, 58, 66, 220)},
-        {XT_X, "X", fcx - spread, fcy, IM_COL32(58, 128, 224, 85), IM_COL32(58, 128, 224, 220)},
-        {XT_Y, "Y", fcx, fcy - spread, IM_COL32(224, 178, 52, 85), IM_COL32(224, 178, 52, 220)},
-    };
-    for (const auto &b : face) {
-        const bool on = (g_live_touch_mask & b.bit) != 0u;
-        dl->AddCircleFilled(ImVec2(b.x, b.y), btn_r, on ? b.ring : b.fill, 28);
-        dl->AddCircle(ImVec2(b.x, b.y), btn_r, b.ring, 28, 2.5f);
-        const ImVec2 ts = ImGui::CalcTextSize(b.lbl);
-        dl->AddText(ImVec2(b.x - ts.x * 0.5f, b.y - ts.y * 0.5f), IM_COL32(255, 255, 255, 240), b.lbl);
+            // Top shoulders, triggers, BACK, START, MENU (exact hitboxes from L.pills)
+            const float pill_font_sz = std::clamp(L.pills[4].h * 0.48f, 14.0f, 44.0f);
+            for (const auto &p : L.pills) {
+                const bool on = p.bit != 0u && (g_live_touch_mask & p.bit) != 0u;
+                const ImU32 fill = IM_COL32(p.cr, p.cg, p.cb, on ? 205 : 68);
+                const ImU32 ring = IM_COL32(p.cr, p.cg, p.cb, on ? 255 : 205);
+                dl->AddRectFilled(ImVec2(p.x, p.y), ImVec2(p.x + p.w, p.y + p.h), fill, 10.0f);
+                dl->AddRect(ImVec2(p.x, p.y), ImVec2(p.x + p.w, p.y + p.h), ring, 10.0f, 0, 2.0f);
+                const ImVec2 ts = font->CalcTextSizeA(pill_font_sz, FLT_MAX, 0.0f, p.label);
+                dl->AddText(font, pill_font_sz,
+                            ImVec2(p.x + (p.w - ts.x) * 0.5f, p.y + (p.h - ts.y) * 0.5f),
+                            IM_COL32(255, 255, 255, 240), p.label);
+            }
+        }
+        return;
     }
 
-    const float pw = u * 0.145f;
-    const float ph = u * 0.064f;
-    const float top_y = height * 0.06f;
-    struct Pill { uint32_t bit; const char *lbl; float x, y, w, h; };
-    const Pill pills[7] = {
-        {XT_LT,    "LT",    width * 0.03f, top_y, pw, ph},
-        {XT_LB,    "LB",    width * 0.03f + pw + 10.0f, top_y, pw, ph},
-        {XT_RB,    "RB",    width * 0.97f - pw * 2.0f - 10.0f, top_y, pw, ph},
-        {XT_RT,    "RT",    width * 0.97f - pw, top_y, pw, ph},
-        {XT_BACK,  "BACK",  width * 0.50f - pw * 1.12f, height * 0.89f, pw, ph * 0.88f},
-        {XT_START, "START", width * 0.50f + pw * 0.12f, height * 0.89f, pw, ph * 0.88f},
-        {0u,       "PAD",   width * 0.50f - pw * 0.48f, top_y, pw * 0.96f, ph * 0.88f},
+    // Full-screen responsive touch In-Game Menu (same MenuLayout as hit_test_menu_item!)
+    ensure_menu_settings_loaded();
+    const MenuLayout M = compute_menu_layout(width, height);
+
+    // Dim backdrop
+    dl->AddRectFilled(ImVec2(0.0f, 0.0f), ImVec2(width, height), IM_COL32(5, 6, 12, 175));
+
+    // Modal card
+    dl->AddRectFilled(ImVec2(M.panel.x, M.panel.y),
+                      ImVec2(M.panel.x + M.panel.w, M.panel.y + M.panel.h),
+                      IM_COL32(14, 18, 30, 242), M.radius * 1.3f);
+    dl->AddRect(ImVec2(M.panel.x, M.panel.y),
+                ImVec2(M.panel.x + M.panel.w, M.panel.y + M.panel.h),
+                IM_COL32(0, 220, 255, 185), M.radius * 1.3f, 0, 3.0f);
+
+    // Header
+    const char *title = "PROJECT TENSHIN — DOA3++ MENU";
+    const ImVec2 title_sz = font->CalcTextSizeA(M.font_title, FLT_MAX, 0.0f, title);
+    dl->AddText(font, M.font_title,
+                ImVec2(M.header.x + (M.header.w - title_sz.x) * 0.5f,
+                       M.header.y + (M.header.h - title_sz.y) * 0.5f),
+                IM_COL32(0, 245, 255, 255), title);
+    dl->AddLine(ImVec2(M.header.x, M.header.y + M.header.h),
+                ImVec2(M.header.x + M.header.w, M.header.y + M.header.h),
+                IM_COL32(0, 220, 255, 110), 2.0f);
+
+    const char *touch_val[3] = {
+        physical_gamepad_connected() ? "AUTO (Gamepad)" : "AUTO (Touch)",
+        "ALWAYS ON",
+        "OFF"
     };
-    for (const auto &p : pills) {
-        const bool on = p.bit != 0u && (g_live_touch_mask & p.bit) != 0u;
-        dl->AddRectFilled(ImVec2(p.x, p.y), ImVec2(p.x + p.w, p.y + p.h),
-                          on ? IM_COL32(232, 191, 138, 195) : IM_COL32(20, 20, 32, 95), 8.0f);
-        dl->AddRect(ImVec2(p.x, p.y), ImVec2(p.x + p.w, p.y + p.h),
-                    IM_COL32(232, 191, 138, 190), 8.0f, 0, 1.8f);
-        const ImVec2 ts = ImGui::CalcTextSize(p.lbl);
-        dl->AddText(ImVec2(p.x + (p.w - ts.x) * 0.5f, p.y + (p.h - ts.y) * 0.5f),
-                    IM_COL32(255, 255, 255, 235), p.lbl);
+    char scale_val[24];
+    std::snprintf(scale_val, sizeof(scale_val), "%dx (reboot)", g_menu_cfg.scale);
+    char screen_val[32];
+    std::snprintf(screen_val, sizeof(screen_val), "%s (reboot)", g_menu_cfg.screen.c_str());
+    char water_val[32];
+    std::snprintf(water_val, sizeof(water_val), "%s (reboot)", g_menu_cfg.simple_water ? "ON" : "OFF");
+    char vol_val[32];
+    std::snprintf(vol_val, sizeof(vol_val), "%d%% (reboot)", g_menu_cfg.volume);
+
+    const char *labels[kMenuItemCount] = {
+        "Resume Game",
+        "Touch Controls",
+        "Resolution Scale",
+        "Aspect Ratio",
+        "Adreno Simple Water",
+        "Audio Volume",
+        "Quit Game"
+    };
+    const char *values[kMenuItemCount] = {
+        "",
+        touch_val[g_touch_mode],
+        scale_val,
+        screen_val,
+        water_val,
+        vol_val,
+        ""
+    };
+
+    for (int i = 0; i < kMenuItemCount; ++i) {
+        const MenuRect &r = M.items[i];
+        const bool pressed = (g_menu_pressed_idx == i);
+        ImU32 bg = pressed ? IM_COL32(0, 175, 215, 230) : IM_COL32(28, 36, 56, 225);
+        ImU32 border = pressed ? IM_COL32(0, 245, 255, 255) : IM_COL32(85, 130, 175, 170);
+        if (i == 0) {
+            bg = pressed ? IM_COL32(36, 195, 115, 240) : IM_COL32(22, 120, 72, 225);
+            border = IM_COL32(75, 245, 155, 220);
+        } else if (i == 6) {
+            bg = pressed ? IM_COL32(215, 45, 75, 240) : IM_COL32(130, 28, 48, 225);
+            border = IM_COL32(255, 95, 120, 220);
+        }
+
+        dl->AddRectFilled(ImVec2(r.x, r.y), ImVec2(r.x + r.w, r.y + r.h), bg, M.radius);
+        dl->AddRect(ImVec2(r.x, r.y), ImVec2(r.x + r.w, r.y + r.h), border, M.radius, 0, 2.5f);
+
+        const float pad = r.h * 0.35f;
+        const ImVec2 lsz = font->CalcTextSizeA(M.font_item, FLT_MAX, 0.0f, labels[i]);
+        if (values[i][0] == '\0') {
+            dl->AddText(font, M.font_item,
+                        ImVec2(r.x + (r.w - lsz.x) * 0.5f, r.y + (r.h - lsz.y) * 0.5f),
+                        IM_COL32(255, 255, 255, 255), labels[i]);
+        } else {
+            dl->AddText(font, M.font_item,
+                        ImVec2(r.x + pad, r.y + (r.h - lsz.y) * 0.5f),
+                        IM_COL32(240, 246, 255, 255), labels[i]);
+            const ImVec2 vsz = font->CalcTextSizeA(M.font_item, FLT_MAX, 0.0f, values[i]);
+            dl->AddText(font, M.font_item,
+                        ImVec2(r.x + r.w - pad - vsz.x, r.y + (r.h - vsz.y) * 0.5f),
+                        IM_COL32(255, 210, 90, 255), values[i]);
+        }
     }
 }
 #endif

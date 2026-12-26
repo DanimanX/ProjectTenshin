@@ -489,6 +489,7 @@ static void create_fiber_adapter(void)
         .entry = entry,
         .native_fiber = native_fiber,
     };
+#ifndef __ANDROID__
     fprintf(
         stderr,
         "recomp fiber: created handle=0x%08" PRIx32 " entry=0x%08" PRIx32
@@ -496,6 +497,7 @@ static void create_fiber_adapter(void)
         guest_handle,
         entry,
         parameter);
+#endif
     finish(entry_esp, 3u, guest_handle);
 }
 

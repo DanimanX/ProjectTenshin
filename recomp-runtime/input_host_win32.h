@@ -10,6 +10,7 @@ extern "C" {
 #endif
 
 bool recomp_input_host_sample(uint32_t port, RecompInputGamepad *gamepad);
+bool recomp_input_host_has_physical_gamepad(void);
 
 void recomp_input_host_set_vibration(
     uint32_t port,

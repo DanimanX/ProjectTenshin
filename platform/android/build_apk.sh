@@ -53,6 +53,17 @@ if [ -z "$SDK_DIR" ] || [ ! -d "$SDK_DIR" ]; then
 fi
 printf 'sdk.dir=%s\n' "$SDK_DIR" > "$HERE/local.properties"
 
+verify_sha256() {
+  local expected="$1" file="$2"
+  local actual
+  if command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+  else
+    actual="$(sha256sum "$file" | awk '{print $1}')"
+  fi
+  [ "$actual" = "$expected" ] || { echo "SHA256 mismatch for $file: $actual != $expected" >&2; return 1; }
+}
+
 # Fetch & verify pinned SDL3 3.4.12 source
 BDIR="$ROOT/build-android"
 SDL3_SRC="${TENSHIN_SDL3_SRC:-$BDIR/SDL3-$SDL3_VER}"
@@ -61,7 +72,7 @@ if [ ! -f "$SDL3_SRC/CMakeLists.txt" ]; then
   mkdir -p "$BDIR/dl"
   TAR="$BDIR/dl/SDL3-$SDL3_VER.tar.gz"
   curl -fsSL --retry 3 "https://github.com/libsdl-org/SDL/releases/download/release-$SDL3_VER/SDL3-$SDL3_VER.tar.gz" -o "$TAR"
-  echo "$SDL3_SHA  $TAR" | sha256sum -c --quiet
+  verify_sha256 "$SDL3_SHA" "$TAR"
   tar -xzf "$TAR" -C "$BDIR"
 fi
 
@@ -72,7 +83,7 @@ if [ ! -f "$IMGUI_SRC/imgui.cpp" ]; then
   mkdir -p "$BDIR/dl" "$ROOT/extern"
   TAR="$BDIR/dl/imgui-$IMGUI_VER.tar.gz"
   curl -fsSL --retry 3 "https://github.com/ocornut/imgui/archive/refs/tags/v$IMGUI_VER.tar.gz" -o "$TAR"
-  echo "$IMGUI_SHA  $TAR" | sha256sum -c --quiet
+  verify_sha256 "$IMGUI_SHA" "$TAR"
   tar -xzf "$TAR" -C "$ROOT/extern"
   rm -rf "$ROOT/extern/imgui"
   mv "$ROOT/extern/imgui-$IMGUI_VER" "$ROOT/extern/imgui"
@@ -123,12 +134,17 @@ if [ -n "${TENSHIN_DISC:-}" ]; then
   if [ ! -d "$ROOT/tools/xboxrecomp/tools" ]; then
     git -C "$ROOT" submodule update --init tools/xboxrecomp
   fi
-  META_ENV="$(python3 - "$ROOT" "$TENSHIN_DISC" <<'PYEOF'
+  PYTHON="python3"
+  [ -x "$ROOT/private/venv/bin/python3" ] && PYTHON="$ROOT/private/venv/bin/python3"
+  META_FILE="$BDIR/aot_meta.env"
+  rm -f "$META_FILE"
+  "$PYTHON" - "$ROOT" "$TENSHIN_DISC" "$META_FILE" <<'PYEOF'
 import gzip, sys, uuid
 from pathlib import Path
 
 root = Path(sys.argv[1]).resolve()
 src = Path(sys.argv[2]).resolve()
+meta_file = Path(sys.argv[3])
 sys.path.insert(0, str(root / "tools"))
 import build_game
 
@@ -157,14 +173,17 @@ manifest, ebp = build_game.program_manifest(generated)
 if (manifest, ebp) != (version["program"], version["ebp"]):
     raise ValueError(f"Generated program {manifest} differs from validated {version['program']}")
 
-print(f"PROG_DIR={generated.as_posix()}")
-print(f"PROG_MANIFEST={manifest}")
-print(f"PROG_EBP={ebp}")
-print(f"PROG_JP={'ON' if version['jp'] else 'OFF'}")
-print(f"PROG_EUR={'ON' if version['eur'] else 'OFF'}")
+meta_file.write_text(
+    f"PROG_DIR='{generated.as_posix()}'\n"
+    f"PROG_MANIFEST='{manifest}'\n"
+    f"PROG_EBP='{ebp}'\n"
+    f"PROG_JP='{'ON' if version['jp'] else 'OFF'}'\n"
+    f"PROG_EUR='{'ON' if version['eur'] else 'OFF'}'\n",
+    encoding="utf-8",
+)
 PYEOF
-)"
-  eval "$META_ENV"
+  # shellcheck disable=SC1090
+  source "$META_FILE"
   GRADLE_ARGS+=(
     "-PtenshinProgramDir=$PROG_DIR"
     "-PtenshinProgramManifest=$PROG_MANIFEST"

@@ -46,14 +46,6 @@ public:
     void render(SDL_Renderer *ren, int ow, int oh, uint32_t active_bits, bool visible);
     void release_texture();
 
-private:
-    struct Finger {
-        int64_t id = 0;
-        float x = 0.0f;
-        float y = 0.0f;
-        bool is_dpad = false;
-    };
-
     struct CircleBtn {
         uint32_t bit;
         const char *label;
@@ -76,6 +68,14 @@ private:
     };
 
     static Layout compute_layout(int ow, int oh);
+
+private:
+    struct Finger {
+        int64_t id = 0;
+        float x = 0.0f;
+        float y = 0.0f;
+        bool is_dpad = false;
+    };
 
     std::vector<Finger> fingers_;
     mutable float stick_dx_ = 0.0f;
