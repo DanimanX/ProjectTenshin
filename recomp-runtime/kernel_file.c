@@ -2174,6 +2174,7 @@ static void bridge_nt_write_file(void)
         *recomp_memory_u32(io_status_block + 4u) = bytes_written;
     }
 
+#ifndef __ANDROID__
     fprintf(
         stderr,
         "recomp kernel: NtWriteFile handle=%u buffer=0x%08x len=%u"
@@ -2185,6 +2186,7 @@ static void bridge_nt_write_file(void)
         (unsigned)bytes_written,
         policy,
         (unsigned)status);
+#endif
 
     if (interrupt_after_write) {
         fprintf(stderr, "recomp save fault: interrupt after write=%u\n", save_write_number);
@@ -2287,6 +2289,7 @@ static void bridge_nt_read_file(void)
         *recomp_memory_u32(io_status_block + 4u) = bytes_read;
     }
 
+#ifndef __ANDROID__
     fprintf(
         stderr,
         "recomp kernel: NtReadFile handle=%u buffer=0x%08x len=%u"
@@ -2298,6 +2301,7 @@ static void bridge_nt_read_file(void)
         (unsigned)bytes_read,
         policy,
         (unsigned)status);
+#endif
 
     if (kernel_arg(3u) != 0u && (status & 0xc0000000u) != 0xc0000000u) {
         recomp_kernel_queue_user_apc(

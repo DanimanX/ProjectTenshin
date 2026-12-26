@@ -44,7 +44,7 @@ extern "C" int recomp_runtime_test_entry(int argc, char **argv);
 #endif
 
 #ifndef TENSHIN_VERSION
-#define TENSHIN_VERSION "1.3.4"
+#define TENSHIN_VERSION "1.3.5"
 #endif
 
 namespace {
@@ -434,10 +434,12 @@ int main(int argc, char **argv) {
     std::filesystem::create_directories(tmp_dir, ec);
 
 #ifdef __ANDROID__
-    // Persist stdout/stderr to <externalFilesDir>/last_run.log so any boot error is inspectable.
+    // Never pop up the Android soft keyboard over DOA3 gameplay.
+    SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0");
+    // Use 64 KB full buffering on last_run.log to avoid FUSE write stalls.
     const std::string log_path = ext_root + "/last_run.log";
     if (FILE *lf = std::freopen(log_path.c_str(), "w", stderr)) {
-        std::setvbuf(lf, nullptr, _IOLBF, 0);
+        std::setvbuf(lf, nullptr, _IOFBF, 65536u);
     }
     __android_log_print(ANDROID_LOG_INFO, "ProjectTenshin",
                         "Starting v%s disc_dir=%s log=%s", TENSHIN_VERSION,

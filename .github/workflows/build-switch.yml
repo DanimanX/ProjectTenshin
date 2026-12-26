@@ -35,7 +35,7 @@ jobs:
           if [ "$REF_TYPE" = "tag" ]; then
             VER="${REF_NAME#v}"
           else
-            VER="1.3.4"
+            VER="1.3.5"
           fi
           chmod +x platform/switch/make_nro.sh platform/switch/build_switch_docker.sh tools/build-switch-game.sh
           mkdir -p dist

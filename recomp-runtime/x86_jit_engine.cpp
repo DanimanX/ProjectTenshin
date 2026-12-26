@@ -152,6 +152,8 @@ struct JitEngineState {
     TrapKind trap_kind = TRAP_NONE;
     uint32_t trap_va = 0;
     uint32_t skip_wrap_va = 0;
+    uint8_t orig_adxf_pt_stat = 0;
+    uint8_t orig_adxf_stat = 0;
     int call_depth = 0;
     bool trace = false;
 };
@@ -416,6 +418,23 @@ static void run_jit_loop(uint32_t entry_va, bool skip_initial_wrap)
                 pc = ret_addr;
                 continue;
             }
+            if (va == 0x00169150u || va == 0x00168de0u) {
+                /* CRI ADXF_GetPtStat / ADXF_GetStat poll wrapper without UC_HOOK_CODE:
+                 * advance ADXM server, single-step original instruction, re-arm INT3. */
+                recomp_cri_adxm_server_step();
+                const uint8_t orig = (va == 0x00169150u) ? g_jit.orig_adxf_pt_stat : g_jit.orig_adxf_stat;
+                g_jit.ram[va] = orig;
+                (void)uc_ctl_remove_cache(g_jit.uc, va, va + 1u);
+                sync_gprs_to_uc();
+                (void)uc_emu_start(g_jit.uc, va, 0u, 0u, 1u);
+                sync_gprs_from_uc();
+                g_jit.ram[va] = 0xCCu;
+                (void)uc_ctl_remove_cache(g_jit.uc, va, va + 1u);
+                uint32_t next_eip = 0u;
+                uc_reg_read(g_jit.uc, UC_X86_REG_EIP, &next_eip);
+                pc = next_eip;
+                continue;
+            }
             if (RecompFunction manual = recomp_lookup_manual(va); manual != nullptr) {
                 const uint32_t ret_addr = *recomp_memory_u32(recomp_runtime.registers.esp);
                 recomp_last_dispatch_address = va;
@@ -608,18 +627,16 @@ int recomp_jit_init(
     uc_hook_add(g_jit.uc, &h, UC_HOOK_MEM_INVALID, reinterpret_cast<void *>(hook_mem_invalid), nullptr, 1, 0);
     g_jit.hooks.push_back(h);
 
-    /* Register single-byte code hooks for the 9 wrapped game functions. */
-    for (const auto &entry : kWrappedHooks) {
-        uc_hook wh = 0;
-        uc_hook_add(g_jit.uc, &wh, UC_HOOK_CODE,
-                    reinterpret_cast<void *>(hook_wrapped_code), nullptr,
-                    entry.address, entry.address);
-        g_jit.hooks.push_back(wh);
-    }
+    /* Patch the 2 CRI ADXF poll functions with INT3 (zero UC_HOOK_CODE so QEMU TCG
+     * retains 100% full AArch64 TB-to-TB block chaining across all game functions). */
+    g_jit.orig_adxf_pt_stat = guest_ram[0x00169150u];
+    guest_ram[0x00169150u] = 0xCCu;
+    g_jit.orig_adxf_stat = guest_ram[0x00168de0u];
+    guest_ram[0x00168de0u] = 0xCCu;
 
     std::fprintf(stderr,
-        "recomp jit: Unicorn x86-32 TCG ready (thunks=%zu, manuals=%zu, wrapped=%zu)\n",
-        patched_thunks, patched_manuals, sizeof(kWrappedHooks) / sizeof(kWrappedHooks[0]));
+        "recomp jit: Unicorn x86-32 TCG ready (thunks=%zu, manuals=%zu, adxf_traps=2, full_tcg_chaining=1)\n",
+        patched_thunks, patched_manuals);
     return 0;
 }
 

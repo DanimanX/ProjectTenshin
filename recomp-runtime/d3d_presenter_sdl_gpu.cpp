@@ -3290,7 +3290,9 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     }
     // Take the focus from the launcher: an unfocused window gets no pad input.
     if (!headless) SDL_RaiseWindow(window);
+#ifndef __ANDROID__
     SDL_StartTextInput(window); // netplay menu text
+#endif
 
     SDL_GPUPresentMode present_mode = SDL_GPU_PRESENTMODE_VSYNC;
     if (preferMailbox(immediate_present_setting) &&
