@@ -15,8 +15,13 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#if !defined(__SWITCH__)
 #include <sys/file.h>
+#endif
 #include <unistd.h>
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
 #endif
 
 namespace fs = std::filesystem;
@@ -208,7 +213,7 @@ void write_file(const fs::path &path, std::string_view data)
    with no rollback. */
 void sync_to_disk(const fs::path &path)
 {
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__SWITCH__)
     for (const fs::path &target : {path, path.parent_path()}) {
         const int fd = open(target.c_str(), O_RDONLY | O_CLOEXEC);
         require(fd >= 0);
@@ -222,7 +227,7 @@ void sync_to_disk(const fs::path &path)
         require(synced);
     }
 #else
-    // shortcut: Windows keeps its tested behavior; flush here if a Windows torn save is reported.
+    // shortcut: Windows and Switch SDMC FAT32 skip directory fsync.
     (void)path;
 #endif
 }
@@ -551,7 +556,9 @@ extern "C" bool recomp_save_initialize(const char *disc_root)
         if (exists_plain(lock_path)) require(fs::is_regular_file(lock_path));
         journal_lock = open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
         require(journal_lock >= 0);
+#if !defined(__SWITCH__)
         require(flock(journal_lock, LOCK_EX | LOCK_NB) == 0);
+#endif
 #endif
         if (created) {
             write_file(journal / "version", version);

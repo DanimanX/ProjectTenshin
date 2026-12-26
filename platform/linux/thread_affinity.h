@@ -193,7 +193,12 @@ inline bool set_current_thread_cpus(const std::vector<int> &cpus) {
         }
     }
     if (added == 0) return false;
+#if defined(__ANDROID__)
+    // Bionic exposes sched_setaffinity(0, ...) rather than pthread_setaffinity_np.
+    return ::sched_setaffinity(0, sizeof(set), &set) == 0;
+#else
     return ::pthread_setaffinity_np(::pthread_self(), sizeof(set), &set) == 0;
+#endif
 #else
     (void)cpus;
     return false;

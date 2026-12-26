@@ -2177,6 +2177,10 @@ static ShadercResultReleaseFn s_shaderc_res_release = nullptr;
 static bool loadShadercSymbols() {
 #ifdef _WIN32
     SDL_SharedObject *h = SDL_LoadObject("shaderc.dll");
+#elif defined(__ANDROID__)
+    // Android APK jniLibs/arm64-v8a ships unversioned shared objects.
+    SDL_SharedObject *h = SDL_LoadObject("libshaderc_shared.so");
+    if (!h) h = SDL_LoadObject("libshaderc.so");
 #else
     SDL_SharedObject *h = SDL_LoadObject("libshaderc_shared.so.1");
     if (!h) h = SDL_LoadObject("libshaderc_shared.so");

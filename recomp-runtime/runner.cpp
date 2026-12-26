@@ -574,7 +574,11 @@ static const char *importName(RecompImportKind kind)
 }
 #endif
 
+#ifdef RECOMP_RUNNER_EMBEDDED
+extern "C" int recomp_runner_main(int argc, char **argv)
+#else
 int main(int argc, char **argv)
+#endif
 {
     recomp_install_host_diagnostics();
 #ifdef _WIN32

@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.2.0 — 2026-12-26
+
+Added **Android (`arm64-v8a` APK)** and **Nintendo Switch (`.nro`, Turbo Switch
+Vulkan / Mesa 26.2.3 NVK)** ports alongside Linux x86_64 and Linux ARM64, with
+automated GitHub Actions builds and unified multi-platform releases. See
+[docs/release-notes/v1.2.0.md](docs/release-notes/v1.2.0.md),
+[docs/android.md](docs/android.md), and
+[docs/nintendo-switch.md](docs/nintendo-switch.md).
+
+### Added
+
+- **Android port (`platform/android/`)**: Gradle + Android NDK 27 (`arm64-v8a`)
+  project (`org.danimanx.projecttenshin`), `ProjectTenshinActivity.java` with
+  Android SAF disc folder importer, toggleable Xbox / DOA3 touch controller
+  overlay (`touch_pad.cpp`), live Android Vulkan hardware probe, embedded
+  AArch64 runtime self-test suite, and `platform/android/build_apk.sh` (both
+  ROM-free CI APKs and local `TENSHIN_DISC=...` BYOD AOT APKs).
+- **Nintendo Switch port (`platform/switch/`)**: devkitA64 + libnx +
+  **Turbo Switch Vulkan (`v2.0`, Mesa 26.2.3 NVK static `libvulkan.a`)**
+  presenter and Tegra X1 hardware probe (`switch_vk.cpp`), Joy-Con / Pro
+  Controller UI with embedded AArch64 runtime self-test suite,
+  `platform/switch/make_nro.sh`, and `platform/switch/build_switch_docker.sh`.
+- **GitHub Actions CI**: `.github/workflows/build-android.yml` and
+  `.github/workflows/build-switch.yml`, verifying APK signatures and Switch NVK
+  symbols and publishing all four targets into each `v*` GitHub Release.
+
+### Changed
+
+- `recomp-runtime/native_fiber.c`, `win32_compat.c`, `save_transaction.cpp`,
+  `d3d_presenter_sdl_gpu.cpp`, and `CMakeLists.txt` gained Android and
+  Nintendo Switch (`__SWITCH__` / devkitA64 / newlib) portability support.
+- `platform/linux/thread_affinity.h` uses `sched_setaffinity` on Android Bionic,
+  and `platform/linux/vulkan_freedreno.h` probes Android Snapdragon SoC
+  properties (`ro.soc.model`, `ro.board.platform`).
+
 ## 1.1.0 — 2026-11-28
 
 Linux **x86_64** is now a full target beside ARM64/Snapdragon, verified on an

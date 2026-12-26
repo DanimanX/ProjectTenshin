@@ -51,6 +51,43 @@ if(WIN32)
         add_custom_command(TARGET ${target} POST_BUILD COMMAND "${CMAKE_COMMAND}" -E
             copy_if_different "${RECOMP_SHADERC_DLL}" "$<TARGET_FILE_DIR:${target}>")
     endfunction()
+elseif(ANDROID)
+    # Android (arm64-v8a): build SDL3 3.4.12 as a shared library (libSDL3.so)
+    # directly from an unpacked source tree (RECOMP_SDL3_SRC) or FetchContent,
+    # mirroring ProjectGauntlet's Android build setup.
+    set(RECOMP_SDL3_SRC "" CACHE PATH "Path to unpacked SDL3 source tree for Android builds")
+    set(SDL_SHARED ON CACHE BOOL "" FORCE)
+    set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+    set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+    set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+    if(RECOMP_SDL3_SRC AND EXISTS "${RECOMP_SDL3_SRC}/CMakeLists.txt")
+        add_subdirectory("${RECOMP_SDL3_SRC}" "${CMAKE_BINARY_DIR}/sdl3" EXCLUDE_FROM_ALL)
+    else()
+        if(POLICY CMP0135)
+            cmake_policy(SET CMP0135 NEW)
+        endif()
+        include(FetchContent)
+        FetchContent_Declare(SDL3
+            URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.12/SDL3-3.4.12.tar.gz
+            URL_HASH SHA256=f07b958a9ac5020fb7a44cadb957f658b2149c3c8abb4f63145fac9303249db7)
+        FetchContent_MakeAvailable(SDL3)
+    endif()
+    set(SDL3_FOUND TRUE)
+    function(recomp_use_sdl3 target)
+        target_link_libraries(${target} PRIVATE SDL3::SDL3-shared)
+    endfunction()
+elseif(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+    # Nintendo Switch (devkitA64 + libnx): uses switch-sdl2 for audio/gamepad
+    # and Turbo Switch Vulkan (Mesa 26.2.3 NVK static libvulkan.a) for GPU.
+    option(RECOMP_SWITCH_VULKAN "Link Turbo Switch Vulkan (Mesa 26.2.3 NVK libvulkan.a) on Nintendo Switch" ON)
+    set(RECOMP_TURBO_VULKAN_DIR "" CACHE PATH "Path to extracted turbo-switch-vulkan package")
+    set(RECOMP_VULKAN_HEADERS_DIR "" CACHE PATH "Path containing vulkan/vulkan.h headers for Nintendo Switch")
+    set(SDL3_FOUND FALSE)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(SWITCH_SDL2 REQUIRED IMPORTED_TARGET sdl2)
+    function(recomp_use_sdl3 target)
+    endfunction()
 else()
     # macOS builds need SDL3 (brew install sdl3). Linux uses the system SDL3,
     # or builds it when RECOMP_FETCH_SDL3 is on, as build_game.py asks (Ubuntu
@@ -116,6 +153,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_compile_definitions(_GNU_SOURCE)
     # glibc keeps libm separate; macOS links it with libSystem.
     link_libraries(Threads::Threads ${CMAKE_DL_LIBS} m)
+elseif(ANDROID)
+    add_compile_definitions(_GNU_SOURCE)
+    link_libraries(${CMAKE_DL_LIBS} m)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+    add_compile_definitions(_GNU_SOURCE)
+    link_libraries(m)
 endif()
 
 # Clang contracts a*b+c into FMA by default on AArch64. Keep IEEE operation
@@ -137,7 +180,7 @@ if(MINGW)
 endif()
 
 if(NOT WIN32)
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64" OR ANDROID_ABI STREQUAL "arm64-v8a" OR CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
         set(RECOMP_FIBER_ASM fiber_switch_arm64.S)
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64")
         set(RECOMP_FIBER_ASM fiber_switch_x86_64.S)
@@ -243,8 +286,9 @@ endif()
 
 set(RECOMP_PROGRAM_EBP_EXPECTED 11052 CACHE STRING
     "Expected generated EBP prologue override count")
+set(RECOMP_APP_VERSION "1.2.0" CACHE STRING "ProjectTenshin display version for mobile/console packages")
 
-add_executable(recomp_runtime_test
+set(_recomp_runtime_test_sources
     runtime.c
     recomp_math.c
     stop_report.c
@@ -342,6 +386,9 @@ add_executable(recomp_runtime_test
     kernel_video_test.c
     kernel_ordinals.c
     "${_recomp_test_leaf_source}")
+
+if(NOT ANDROID AND NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+add_executable(recomp_runtime_test ${_recomp_runtime_test_sources})
 target_include_directories(recomp_runtime_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}")
 if(WIN32)
@@ -367,6 +414,7 @@ target_compile_definitions(recomp_runtime_test PRIVATE
 if(_recomp_test_uses_public_fixture)
     target_compile_definitions(recomp_runtime_test PRIVATE
         RECOMP_PUBLIC_LEAF_FIXTURE)
+endif()
 endif()
 
 if(RECOMP_BOUNDARY_SOURCE)
@@ -788,7 +836,9 @@ if(RECOMP_PROGRAM_DIR)
         "${CMAKE_CURRENT_SOURCE_DIR}/../xbe")
     target_link_libraries(recomp_program_objects PUBLIC recomp_imgui recomp_netplay libminiupnpc-static)
     # The runners link SDL3 and copy its DLL; object libraries take no POST_BUILD.
-    if(TARGET SDL3::SDL3)
+    if(TARGET SDL3::SDL3-shared)
+        target_link_libraries(recomp_program_objects PRIVATE SDL3::SDL3-shared)
+    elseif(TARGET SDL3::SDL3)
         target_link_libraries(recomp_program_objects PRIVATE SDL3::SDL3)
     endif()
     # Netplay pairs runners of one release (VERSION) or commit and one program,
@@ -861,7 +911,7 @@ if(RECOMP_PROGRAM_DIR)
         recomp_add_program_runner(recomp_program_runner_vulkan
             d3d_presenter_sdl_gpu.cpp overlay_sdl_gpu.cpp)
         recomp_use_shaderc(recomp_program_runner_vulkan)
-    else()
+    elseif(NOT ANDROID AND NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
         recomp_add_program_runner(recomp_program_runner
             d3d_presenter_sdl_gpu.cpp overlay_sdl_gpu.cpp)
     endif()
@@ -874,6 +924,107 @@ if(RECOMP_PROGRAM_DIR)
     endif()
 endif()
 
+if(ANDROID)
+    enable_language(ASM)
+    # Validate that the full SDL3 GPU Vulkan presenter, Dear ImGui overlay, and
+    # SDL3 audio output compile cleanly for Android arm64-v8a on every CI build.
+    add_library(recomp_android_vulkan STATIC
+        d3d_presenter_sdl_gpu.cpp
+        overlay_sdl_gpu.cpp
+        overlay_imgui_panel.cpp
+        d3d_vertex_program.cpp
+        audio_output_sdl.cpp
+        d3d_draw_model.c
+        d3d_texture_model.c
+        overlay_text.c
+        screenshot.c
+        input_keyboard_win32.c)
+    target_include_directories(recomp_android_vulkan PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../platform/linux")
+    target_link_libraries(recomp_android_vulkan PUBLIC recomp_imgui)
+    recomp_use_sdl3(recomp_android_vulkan)
+
+    if(RECOMP_PROGRAM_DIR)
+        # Local BYOD AOT Android APK: embeds the user's lifted DOA3 program inside libmain.so.
+        set_property(SOURCE runner.cpp APPEND PROPERTY COMPILE_DEFINITIONS RECOMP_RUNNER_EMBEDDED)
+        add_library(tenshin_android SHARED
+            ../platform/android/tenshin_android_main.cpp
+            ../platform/android/touch_pad.cpp
+            d3d_presenter_sdl_gpu.cpp
+            overlay_sdl_gpu.cpp)
+        target_compile_definitions(tenshin_android PRIVATE
+            TENSHIN_ANDROID_HAS_AOT=1
+            TENSHIN_VERSION="${RECOMP_APP_VERSION}")
+        target_link_libraries(tenshin_android PRIVATE recomp_program_objects log android)
+    else()
+        # ROM-free CI / release Android APK: interactive SDL3 Vulkan app, Adreno/Turnip
+        # hardware probe, touch pad test, SAF disc importer, and embedded AArch64 runtime self-tests.
+        add_library(tenshin_android SHARED
+            ../platform/android/tenshin_android_main.cpp
+            ../platform/android/touch_pad.cpp
+            ${_recomp_runtime_test_sources}
+            win32_compat.c
+            ${RECOMP_FIBER_ASM})
+        target_compile_definitions(tenshin_android PRIVATE
+            RECOMP_RUNTIME_TEST_EMBEDDED
+            RECOMP_D3D_FRAME_ENABLED
+            RECOMP_DSOUND_TEST_CLOCK
+            RECOMP_DOAXBV_BINDINGS
+            RECOMP_PUBLIC_LEAF_FIXTURE
+            TENSHIN_VERSION="${RECOMP_APP_VERSION}")
+        target_link_libraries(tenshin_android PRIVATE log android)
+    endif()
+    set_target_properties(tenshin_android PROPERTIES OUTPUT_NAME "main")
+    target_include_directories(tenshin_android PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../platform/linux"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../platform/android")
+    recomp_use_sdl3(tenshin_android)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+    enable_language(ASM)
+    add_executable(projecttenshin_switch
+        ../platform/switch/tenshin_switch_main.cpp
+        ${_recomp_runtime_test_sources}
+        win32_compat.c
+        ${RECOMP_FIBER_ASM})
+    target_include_directories(projecttenshin_switch PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../platform/linux"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../platform/switch")
+    target_compile_definitions(projecttenshin_switch PRIVATE
+        RECOMP_RUNTIME_TEST_EMBEDDED
+        RECOMP_D3D_FRAME_ENABLED
+        RECOMP_DSOUND_TEST_CLOCK
+        RECOMP_DOAXBV_BINDINGS
+        RECOMP_PUBLIC_LEAF_FIXTURE
+        TENSHIN_VERSION="${RECOMP_APP_VERSION}")
+    if(RECOMP_SWITCH_VULKAN)
+        if(NOT RECOMP_TURBO_VULKAN_DIR OR NOT EXISTS "${RECOMP_TURBO_VULKAN_DIR}/lib/libvulkan.a")
+            message(FATAL_ERROR "RECOMP_SWITCH_VULKAN=ON requires RECOMP_TURBO_VULKAN_DIR containing lib/libvulkan.a")
+        endif()
+        target_sources(projecttenshin_switch PRIVATE
+            ../platform/switch/switch_vk.cpp
+            "${RECOMP_TURBO_VULKAN_DIR}/stubs/switch_elf_stubs.c")
+        set_source_files_properties(../platform/switch/switch_vk.cpp PROPERTIES
+            COMPILE_OPTIONS "-Wno-missing-field-initializers")
+        target_compile_definitions(projecttenshin_switch PRIVATE
+            TENSHIN_SWITCH_VULKAN=1
+            VK_USE_PLATFORM_VI_NN=1)
+        if(RECOMP_VULKAN_HEADERS_DIR)
+            target_include_directories(projecttenshin_switch PRIVATE "${RECOMP_VULKAN_HEADERS_DIR}")
+        endif()
+        # Turbo Switch Vulkan MUST precede switch-sdl2 (which pulls in devkitPro's older libEGL.a)
+        # so every Mesa 26.2.3 NVK symbol resolves from libvulkan.a first.
+        target_link_options(projecttenshin_switch PRIVATE -Wl,--gc-sections -Wl,--allow-multiple-definition)
+        target_link_libraries(projecttenshin_switch PRIVATE
+            -Wl,--start-group
+            "${RECOMP_TURBO_VULKAN_DIR}/lib/libvulkan.a"
+            expat zstd z nx stdc++ m
+            -Wl,--end-group)
+    endif()
+    target_link_libraries(projecttenshin_switch PRIVATE PkgConfig::SWITCH_SDL2)
+else()
 if(WIN32)
     add_executable(recomp_d3d_presenter_d3d11_test
         d3d_presenter_d3d11_test.cpp
@@ -1220,4 +1371,5 @@ if(SDL3_FOUND)
     add_executable(tenshin_vk_probe ../platform/linux/tenshin_vk_probe.cpp)
     target_include_directories(tenshin_vk_probe PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../platform/linux")
     recomp_use_sdl3(tenshin_vk_probe)
+endif()
 endif()

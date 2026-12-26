@@ -246,7 +246,9 @@ bool recomp_native_fiber_state_restore(void *handle, const RecompNativeFiberStat
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(__SWITCH__)
 #include <sys/mman.h>
+#endif
 #include <unistd.h>
 
 /* POSIX hosts switch stacks with recomp_fiber_switch (fiber_switch_*.S). It
@@ -274,6 +276,22 @@ static void *native_current(void)
 
 void *recomp_native_fiber_create(LPFIBER_START_ROUTINE entry, void *parameter)
 {
+#if defined(__SWITCH__)
+    const size_t stack_size = 0x100000u;
+    void *stack = aligned_alloc(0x1000u, stack_size);
+    RecompNativeFiber *fiber;
+
+    if (stack == NULL) return NULL;
+    fiber = calloc(1u, sizeof(*fiber));
+    if (fiber == NULL) {
+        free(stack);
+        return NULL;
+    }
+    fiber->stack_memory = stack;
+    fiber->stack_size = stack_size;
+    recomp_native_fiber_restart(fiber, entry, parameter);
+    return fiber;
+#else
     /* The lowest page stays inaccessible, so an overflow faults here as it
        does against a Windows fiber's guard page. */
     const size_t guard_size = (size_t)sysconf(_SC_PAGESIZE);
@@ -296,6 +314,7 @@ void *recomp_native_fiber_create(LPFIBER_START_ROUTINE entry, void *parameter)
     fiber->stack_size = stack_size;
     recomp_native_fiber_restart(fiber, entry, parameter);
     return fiber;
+#endif
 }
 
 void recomp_native_fiber_restart(void *handle, LPFIBER_START_ROUTINE entry, void *parameter)
@@ -340,7 +359,11 @@ void recomp_native_fiber_delete(void *handle)
 
     if (fiber == NULL) return;
     if (fiber->stack_memory != NULL) {
+#if defined(__SWITCH__)
+        free(fiber->stack_memory);
+#else
         munmap(fiber->stack_memory, fiber->stack_size);
+#endif
     }
     if (active_fiber == fiber) active_fiber = NULL;
     free(fiber);

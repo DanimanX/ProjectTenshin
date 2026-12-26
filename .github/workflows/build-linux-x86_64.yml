@@ -106,10 +106,10 @@ jobs:
           echo "No release for $TAG after 10 minutes; creating it with this package only." >&2
           if [ -f "$NOTES" ]; then
             gh release create "$TAG" $FILES \
-              --title "ProjectTenshin $TAG (Linux x86_64 + ARM64, Vulkan)" \
+              --title "ProjectTenshin $TAG (Linux x86_64 + ARM64, Android, Nintendo Switch)" \
               --notes-file "$NOTES" --latest
           else
             gh release create "$TAG" $FILES \
-              --title "ProjectTenshin $TAG (Linux x86_64 + ARM64, Vulkan)" \
+              --title "ProjectTenshin $TAG (Linux x86_64 + ARM64, Android, Nintendo Switch)" \
               --generate-notes --latest
           fi

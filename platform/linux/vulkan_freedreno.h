@@ -20,6 +20,9 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 namespace projecttenshin::vulkan {
 
@@ -174,11 +177,6 @@ inline std::string read_trimmed_file(const char *path) {
 inline FreedrenoInfo probe_freedreno_environment() {
     FreedrenoInfo info;
 #if defined(__linux__)
-    info.soc_model = read_trimmed_file("/proc/device-tree/model");
-    if (info.soc_model.empty()) {
-        info.soc_model = read_trimmed_file("/sys/devices/soc0/soc_id");
-    }
-    std::string compat = read_trimmed_file("/proc/device-tree/compatible");
     auto contains_ci = [](const std::string &hay, const char *needle) {
         if (hay.empty() || !needle) return false;
         std::string h = hay;
@@ -187,6 +185,46 @@ inline FreedrenoInfo probe_freedreno_environment() {
         for (char &c : n) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
         return h.find(n) != std::string::npos;
     };
+#if defined(__ANDROID__)
+    auto read_prop = [](const char *name) -> std::string {
+        char buf[PROP_VALUE_MAX]{};
+        if (__system_property_get(name, buf) > 0) return std::string(buf);
+        return {};
+    };
+    const std::string soc_model = read_prop("ro.soc.model");
+    const std::string soc_mfr = read_prop("ro.soc.manufacturer");
+    const std::string board_plat = read_prop("ro.board.platform");
+    const std::string hardware = read_prop("ro.hardware");
+    info.soc_model = !soc_model.empty() ? soc_model
+                   : (!board_plat.empty() ? board_plat : hardware);
+    if (contains_ci(soc_mfr, "qualcomm") || contains_ci(soc_mfr, "qti") ||
+        contains_ci(soc_model, "sm8") || contains_ci(soc_model, "sm7") ||
+        contains_ci(soc_model, "sdm") || contains_ci(soc_model, "snapdragon") ||
+        contains_ci(board_plat, "kona") || contains_ci(board_plat, "lahaina") ||
+        contains_ci(board_plat, "taro") || contains_ci(board_plat, "kalama") ||
+        contains_ci(board_plat, "pineapple") || contains_ci(board_plat, "sun") ||
+        contains_ci(hardware, "qcom")) {
+        info.is_snapdragon = true;
+    }
+    const char *android_icd_candidates[] = {
+        "/vendor/lib64/hw/vulkan.adreno.so",
+        "/system/vendor/lib64/hw/vulkan.adreno.so",
+        "/vendor/lib64/libvulkan_freedreno.so"
+    };
+    for (const char *cand : android_icd_candidates) {
+        std::error_code ec;
+        if (std::filesystem::exists(cand, ec)) {
+            info.freedreno_icd_found = true;
+            info.icd_path = cand;
+            break;
+        }
+    }
+#else
+    info.soc_model = read_trimmed_file("/proc/device-tree/model");
+    if (info.soc_model.empty()) {
+        info.soc_model = read_trimmed_file("/sys/devices/soc0/soc_id");
+    }
+    std::string compat = read_trimmed_file("/proc/device-tree/compatible");
     if (contains_ci(info.soc_model, "qualcomm") || contains_ci(info.soc_model, "snapdragon") ||
         contains_ci(info.soc_model, "qcom") || contains_ci(info.soc_model, "sm8") ||
         contains_ci(info.soc_model, "sdm8") || contains_ci(info.soc_model, "adreno") ||
@@ -208,13 +246,14 @@ inline FreedrenoInfo probe_freedreno_environment() {
             break;
         }
     }
+#endif
     if (const char *env_icd = std::getenv("VK_DRIVER_FILES")) {
-        if (contains_ci(env_icd, "freedreno")) {
+        if (contains_ci(env_icd, "freedreno") || contains_ci(env_icd, "turnip") || contains_ci(env_icd, "adreno")) {
             info.freedreno_icd_found = true;
             info.icd_path = env_icd;
         }
     } else if (const char *env_icd2 = std::getenv("VK_ICD_FILENAMES")) {
-        if (contains_ci(env_icd2, "freedreno")) {
+        if (contains_ci(env_icd2, "freedreno") || contains_ci(env_icd2, "turnip") || contains_ci(env_icd2, "adreno")) {
             info.freedreno_icd_found = true;
             info.icd_path = env_icd2;
         }

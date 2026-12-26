@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Builds and verifies the ROM-free Nintendo Switch (.nro) package of
+# ProjectTenshin using devkitA64 + libnx + Turbo Switch Vulkan (Mesa 26.2.3 NVK,
+# kkozhelin/turbo-switch-vulkan) + AArch64 fiber/runtime self-test suite.
+# On a v* tag it attaches the Switch release zip and SHA-256 checksum to that
+# tag's GitHub Release.
+#
+# Zero copyrighted game files or ROM-derived game code ever enter the build or artifacts.
+name: Build Nintendo Switch Vulkan
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-switch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Nintendo Switch NRO (devkitA64 + Turbo Switch Vulkan)
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            VER="${REF_NAME#v}"
+          else
+            VER="1.2.0"
+          fi
+          chmod +x platform/switch/make_nro.sh platform/switch/build_switch_docker.sh
+          docker run --rm -e "TENSHIN_VERSION=$VER" -v "$PWD:/w" -w /w devkitpro/devkita64:latest bash -lc '
+            set -e
+            platform/switch/make_nro.sh dist
+            ls -lh dist/*-switch.zip
+          '
+          ZIP="dist/ProjectTenshin-${VER}-switch.zip"
+          (cd dist && sha256sum "$(basename "$ZIP")" > "$(basename "$ZIP").sha256")
+          ls -lh dist/
+
+      - name: Upload Nintendo Switch NRO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProjectTenshin-Nintendo-Switch-Vulkan
+          path: |
+            dist/*-switch.zip
+            dist/*-switch.zip.sha256
+
+      - name: Add Nintendo Switch package to the tag's release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          VER="${TAG#v}"
+          FILES="dist/ProjectTenshin-${VER}-switch.zip dist/ProjectTenshin-${VER}-switch.zip.sha256"
+          NOTES="docs/release-notes/$TAG.md"
+          for attempt in $(seq 1 60); do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release upload "$TAG" $FILES --clobber
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "No release for $TAG after 10 minutes; creating it with the Switch package." >&2
+          if [ -f "$NOTES" ]; then
+            gh release create "$TAG" $FILES \
+              --title "ProjectTenshin $TAG (Linux x86_64 + ARM64, Android, Nintendo Switch)" \
+              --notes-file "$NOTES" --latest
+          else
+            gh release create "$TAG" $FILES \
+              --title "ProjectTenshin $TAG (Linux x86_64 + ARM64, Android, Nintendo Switch)" \
+              --generate-notes --latest
+          fi

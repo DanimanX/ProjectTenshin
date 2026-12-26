@@ -2,22 +2,40 @@
   <img src="assets/projecttenshin-banner.jpg" alt="ProjectTenshin — Dead or Alive 3++ Linux Vulkan port on ARM64 Snapdragon (Mesa Freedreno/Turnip) and x86_64 (Mesa ANV/RADV)" width="100%">
 </p>
 
-# ProjectTenshin — Dead or Alive 3++ Linux / Vulkan Port (x86_64 + ARM64)
+# ProjectTenshin — Dead or Alive 3++ Multi-Platform Vulkan Port (Linux x86_64 + ARM64, Android, Nintendo Switch)
 
 [![Build ARM64 Vulkan](https://github.com/DanimanX/ProjectTenshin/actions/workflows/build-arm64.yml/badge.svg)](https://github.com/DanimanX/ProjectTenshin/actions/workflows/build-arm64.yml)
 [![Build Linux x86_64 Vulkan](https://github.com/DanimanX/ProjectTenshin/actions/workflows/build-linux-x86_64.yml/badge.svg)](https://github.com/DanimanX/ProjectTenshin/actions/workflows/build-linux-x86_64.yml)
+[![Build Android ARM64 Vulkan](https://github.com/DanimanX/ProjectTenshin/actions/workflows/build-android.yml/badge.svg)](https://github.com/DanimanX/ProjectTenshin/actions/workflows/build-android.yml)
+[![Build Nintendo Switch Vulkan](https://github.com/DanimanX/ProjectTenshin/actions/workflows/build-switch.yml/badge.svg)](https://github.com/DanimanX/ProjectTenshin/actions/workflows/build-switch.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
-A native **Linux & Vulkan** port of [NoRain211/doa3-re](https://github.com/NoRain211/doa3-re) (static recompilation of **Dead or Alive 3 / DOA3++** — Original Xbox) for two Linux targets:
+A native **Vulkan** port of [NoRain211/doa3-re](https://github.com/NoRain211/doa3-re) (static recompilation of **Dead or Alive 3 / DOA3++** — Original Xbox) across **four platforms**:
 
-- **x86_64** handhelds, desktops and laptops through **Mesa Intel ANV** or **RADV (AMD)** — MSI Claw, ROG Ally, Legion Go, any Vulkan 1.3 machine. See [docs/x86_64-linux.md](docs/x86_64-linux.md).
-- **ARM64 (AArch64)** on **Qualcomm Snapdragon** Linux devices through **Mesa Freedreno / Turnip** (`libvulkan_freedreno.so`) — see [docs/snapdragon-freedreno.md](docs/snapdragon-freedreno.md).
+- **Linux x86_64** handhelds, desktops and laptops through **Mesa Intel ANV** or **RADV (AMD)** — MSI Claw, ROG Ally, Legion Go, any Vulkan 1.3 machine. See [docs/x86_64-linux.md](docs/x86_64-linux.md).
+- **Linux ARM64 (AArch64)** on **Qualcomm Snapdragon** Linux devices through **Mesa Freedreno / Turnip** (`libvulkan_freedreno.so`) — see [docs/snapdragon-freedreno.md](docs/snapdragon-freedreno.md).
+- **Android (`arm64-v8a` APK)** with **SDL3 3.4.12 + Vulkan**, Snapdragon Prime/Gold pinning, persistent SPIR-V cache, toggleable **Xbox / DOA3 touch controls**, and Android SAF disc folder importer — see [docs/android.md](docs/android.md).
+- **Nintendo Switch (`.nro`)** powered by **devkitA64 + libnx + Turbo Switch Vulkan (Mesa 26.2.3 NVK)** with Tegra X1 GM20B Vulkan presentation and native AArch64 fibers — see [docs/nintendo-switch.md](docs/nintendo-switch.md).
 
 Inspired by the cross-compilation and platform-engineering structure of [ProjectDural](https://github.com/DanimanX/ProjectDural), **ProjectTenshin** pairs `doa3-re`'s static x86→C lifter (`xboxrecomp`) and native fiber/runtime layer with a **Zig 0.17.0** `aarch64-linux-gnu.2.28` cross-build pipeline for Snapdragon, a native host build for x86_64, and **Vulkan** optimizations for both (Freedreno/Turnip specifics on ARM64, hybrid-CPU thread pinning on x86_64).
 
 > **Bring Your Own Data (BYOD):** Zero copyrighted Xbox binaries, game assets, or ROM-derived compiled code are included in this repository or its releases. You must supply your own legally obtained *Dead or Alive 3* Xbox disc (Japan 3.1 recommended, USA 3.0, or Europe 3.2) and build your local runner with `./build_game.sh` (x86_64) or `tools/build-arm64-game.sh` (Snapdragon).
 >
 > *"Dead or Alive 3"* is a trademark of Koei Tecmo Games / Team Ninja. *"Snapdragon"* and *"Adreno"* are trademarks of Qualcomm Incorporated. This project is independent and not affiliated with any rights holder.
+
+---
+
+<div align="center">
+  <img src="assets/tenshin_gameplay.gif" alt="ProjectTenshin running Dead or Alive 3 natively in 16:9 widescreen — Hitomi vs Lei Fang in the Golden Dragon Dojo with lacquered floor reflections and critical hit combos" width="720" />
+
+  <sub>Native static recompilation running <strong>Dead or Alive 3</strong> in true <strong>16:9 widescreen</strong> at 2× internal resolution: Hitomi vs. Lei Fang in the Dojo stage with mirror-polished floor reflections, critical hit combos, and preserved 4:3 HUD.</sub>
+
+  <br/><br/>
+
+  <img src="assets/tenshin_menu.gif" alt="ProjectTenshin Mode Select and Character Select (Kasumi and Hitomi) in native 16:9 widescreen" width="540" />
+
+  <sub>Mode Select over the sunset beach transitioning into Character Select (Kasumi &amp; Hitomi) running natively through the SDL3 GPU presenter.</sub>
+</div>
 
 ---
 
@@ -126,6 +144,27 @@ Copy `dist/ProjectTenshin-Linux-ARM64-Vulkan/` (now containing your locally buil
 ./tenshin_vk_probe.aarch64
 ./run_arm64_vulkan.sh
 ```
+
+### 4. Build for Android (`arm64-v8a` APK) & Nintendo Switch (`.nro`)
+
+**Android APK** (JDK 17 + Android SDK API 36 / NDK 27 / CMake 3.22.1):
+
+```bash
+# ROM-free Vulkan diagnostics, AArch64 runtime self-test, touch pad & SAF disc importer APK:
+platform/android/build_apk.sh
+
+# Personal BYOD AOT APK (embeds your legally obtained DOA3 ISO):
+git submodule update --init tools/xboxrecomp
+TENSHIN_DISC=/path/to/doa3.iso platform/android/build_apk.sh
+```
+
+**Nintendo Switch NRO** (Docker + `devkitpro/devkita64:latest` + Turbo Switch Vulkan / Mesa 26.2.3 NVK):
+
+```bash
+./platform/switch/build_switch_docker.sh dist
+```
+
+See [docs/android.md](docs/android.md) and [docs/nintendo-switch.md](docs/nintendo-switch.md) for installation (Title Takeover on Atmosphere, `adb install` on Android) and full details.
 
 ---
 

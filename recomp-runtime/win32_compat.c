@@ -7,9 +7,11 @@
 #include <time.h>
 #include <errno.h>
 #include <limits.h>
+#if !defined(__SWITCH__)
 #include <fnmatch.h>
 #include <sys/file.h>
 #include <sys/xattr.h>
+#endif
 
 typedef struct RecompWin32FileLock {
     uint64_t offset;
@@ -59,6 +61,74 @@ static int ntfs_name_order(const struct dirent **a, const struct dirent **b)
     }
     return ascii_upper(*x) - ascii_upper(*y);
 }
+
+#ifdef __SWITCH__
+static int switch_qsort_dirent(const void *a, const void *b)
+{
+    return ntfs_name_order((const struct dirent **)a, (const struct dirent **)b);
+}
+
+static bool switch_glob_match(const char *pattern, const char *str)
+{
+    while (*pattern != '\0') {
+        if (*pattern == '*') {
+            while (*pattern == '*') ++pattern;
+            if (*pattern == '\0') return true;
+            for (; *str != '\0'; ++str) {
+                if (switch_glob_match(pattern, str)) return true;
+            }
+            return false;
+        }
+        if (*str == '\0') return false;
+        if (*pattern != '?' &&
+            ascii_upper((unsigned char)*pattern) != ascii_upper((unsigned char)*str)) {
+            return false;
+        }
+        ++pattern;
+        ++str;
+    }
+    return *str == '\0';
+}
+
+static int switch_scandir(const char *dir_path, struct dirent ***namelist)
+{
+    DIR *d = opendir(dir_path);
+    if (!d) return -1;
+    struct dirent **list = NULL;
+    int count = 0;
+    int cap = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (count == cap) {
+            int next_cap = cap == 0 ? 32 : cap * 2;
+            struct dirent **grown = (struct dirent **)realloc(list, (size_t)next_cap * sizeof(*list));
+            if (!grown) {
+                for (int i = 0; i < count; ++i) free(list[i]);
+                free(list);
+                closedir(d);
+                return -1;
+            }
+            list = grown;
+            cap = next_cap;
+        }
+        struct dirent *copy = (struct dirent *)malloc(sizeof(*copy));
+        if (!copy) {
+            for (int i = 0; i < count; ++i) free(list[i]);
+            free(list);
+            closedir(d);
+            return -1;
+        }
+        memcpy(copy, ent, sizeof(*copy));
+        list[count++] = copy;
+    }
+    closedir(d);
+    if (count > 1) {
+        qsort(list, (size_t)count, sizeof(*list), switch_qsort_dirent);
+    }
+    *namelist = list;
+    return count;
+}
+#endif
 
 #ifdef __APPLE__
 /* Finder and non-HFS volumes add metadata files a Windows host never lists. */
@@ -662,7 +732,7 @@ DWORD GetFileAttributesA(LPCSTR lpFileName)
     if (getxattr(norm, "user.win32_attrs", &xattr_val, sizeof(xattr_val), 0, 0) == sizeof(xattr_val)) {
         attrs |= xattr_val;
     }
-#else
+#elif !defined(__SWITCH__)
     uint32_t xattr_val = 0;
     if (getxattr(norm, "user.win32_attrs", &xattr_val, sizeof(xattr_val)) == sizeof(xattr_val)) {
         attrs |= xattr_val;
@@ -730,7 +800,7 @@ BOOL SetFileAttributesA(
     chflags(norm, flags);
     uint32_t val = (uint32_t)dwFileAttributes;
     setxattr(norm, "user.win32_attrs", &val, sizeof(val), 0, 0);
-#else
+#elif !defined(__SWITCH__)
     uint32_t val = (uint32_t)dwFileAttributes;
     setxattr(norm, "user.win32_attrs", &val, sizeof(val), 0);
 #endif
@@ -803,7 +873,11 @@ HANDLE FindFirstFileA(
     }
 
     struct dirent **entries = NULL;
+#ifdef __SWITCH__
+    const int count = switch_scandir(dir_path, &entries);
+#else
     const int count = scandir(dir_path, &entries, listed_on_windows, ntfs_name_order);
+#endif
     if (count < 0) {
         set_last_error_from_errno();
         if (last_error == ERROR_FILE_NOT_FOUND) last_error = ERROR_PATH_NOT_FOUND;
@@ -847,9 +921,15 @@ BOOL FindNextFileA(
         /* Win32 *.* also matches names without a dot. */
         if (h->pattern[0] != '\0' && strcmp(h->pattern, "*") != 0 &&
             strcmp(h->pattern, "*.*") != 0) {
+#ifdef __SWITCH__
+            if (!switch_glob_match(h->pattern, entry->d_name)) {
+                continue;
+            }
+#else
             if (fnmatch(h->pattern, entry->d_name, FNM_CASEFOLD) != 0) {
                 continue;
             }
+#endif
         }
         char full[PATH_MAX];
         if (snprintf(full, sizeof(full), "%s/%s", h->dir_path, entry->d_name) >= (int)sizeof(full)) {
@@ -917,6 +997,7 @@ BOOL LockFile(
         }
     }
 
+#if !defined(__SWITCH__)
     struct flock fl;
     memset(&fl, 0, sizeof(fl));
     fl.l_type = F_WRLCK;
@@ -931,11 +1012,14 @@ BOOL LockFile(
         }
         return FALSE;
     }
+#endif
 
     RecompWin32FileLock *lk = (RecompWin32FileLock *)malloc(sizeof(RecompWin32FileLock));
     if (!lk) {
+#if !defined(__SWITCH__)
         fl.l_type = F_UNLCK;
         fcntl(h->fd, F_SETLK, &fl);
+#endif
         last_error = ERROR_ACCESS_DENIED;
         return FALSE;
     }
@@ -967,6 +1051,7 @@ BOOL UnlockFile(
             RecompWin32FileLock *to_free = *curr;
             *curr = to_free->next;
             free(to_free);
+#if !defined(__SWITCH__)
             struct flock fl;
             memset(&fl, 0, sizeof(fl));
             fl.l_type = F_UNLCK;
@@ -974,6 +1059,7 @@ BOOL UnlockFile(
             fl.l_start = (off_t)offset;
             fl.l_len = (off_t)length;
             fcntl(h->fd, F_SETLK, &fl);
+#endif
             return TRUE;
         }
         curr = &(*curr)->next;
@@ -1048,6 +1134,7 @@ BOOL SetFileInformationByHandle(
                 mode |= S_IWUSR;
             }
             /* Hold owner write while the xattr is stored; see SetFileAttributesA. */
+#if !defined(__SWITCH__)
             if (fchmod(h->fd, mode | S_IWUSR) == 0) {
 #if defined(__APPLE__)
                 u_int flags = (info->FileAttributes & FILE_ATTRIBUTE_HIDDEN) ? 0x8000 : 0;
@@ -1060,8 +1147,12 @@ BOOL SetFileInformationByHandle(
 #endif
                 if ((mode & S_IWUSR) == 0) fchmod(h->fd, mode);
             }
+#else
+            (void)mode;
+#endif
         }
         /* 0 keeps a time; -1 also does, and only stops later automatic updates. */
+#if !defined(__SWITCH__)
         const LONGLONG times[2] = {info->LastAccessTime.QuadPart, info->LastWriteTime.QuadPart};
         struct timespec ts[2];
         for (int i = 0; i < 2; ++i) {
@@ -1076,6 +1167,7 @@ BOOL SetFileInformationByHandle(
             set_last_error_from_errno();
             return FALSE;
         }
+#endif
         return TRUE;
     }
     return FALSE;
@@ -1083,12 +1175,16 @@ BOOL SetFileInformationByHandle(
 
 DWORD GetTempPathA(DWORD nBufferLength, LPSTR lpBuffer)
 {
-    char resolved[PATH_MAX];
     const char *tmp = getenv("TMPDIR");
+#if defined(__SWITCH__)
+    if (!tmp) tmp = "sdmc:/switch/ProjectTenshin/tmp";
+#else
+    char resolved[PATH_MAX];
     if (!tmp) tmp = "/tmp";
     if (realpath(tmp, resolved)) {
         tmp = resolved;
     }
+#endif
     size_t len = strlen(tmp);
     if (len + 2 > nBufferLength) return (DWORD)(len + 2);
     snprintf(lpBuffer, nBufferLength, "%s%s", tmp, (tmp[len - 1] == '/') ? "" : "/");

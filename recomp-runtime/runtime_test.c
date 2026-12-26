@@ -1066,7 +1066,11 @@ static int run_ram_pending_ohci(void)
     return EXIT_SUCCESS;
 }
 
+#ifdef RECOMP_RUNTIME_TEST_EMBEDDED
+int recomp_runtime_test_entry(int argc, char **argv)
+#else
 int main(int argc, char **argv)
+#endif
 {
     int passed = 1;
 

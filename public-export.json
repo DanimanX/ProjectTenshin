@@ -5,8 +5,10 @@
   "include": [
     ".github/ISSUE_TEMPLATE.md",
     ".github/PULL_REQUEST_TEMPLATE.md",
+    ".github/workflows/build-android.yml",
     ".github/workflows/build-arm64.yml",
     ".github/workflows/build-linux-x86_64.yml",
+    ".github/workflows/build-switch.yml",
     ".github/workflows/public-ci.yml",
     ".github/workflows/sign-launchers.yml",
     ".gitmodules",
@@ -21,6 +23,8 @@
     "README.md",
     "assets/icon/icon.png",
     "assets/projecttenshin-banner.jpg",
+    "assets/tenshin_gameplay.gif",
+    "assets/tenshin_menu.gif",
     "build_game.sh",
     "build_steamdeck.sh",
     "install_deps.sh",
@@ -35,8 +39,10 @@
     "docs/agents/triage-labels.md",
     "docs/adr/0001-shared-runtime.md",
     "docs/adr/0002-three-platform-targets.md",
+    "docs/android.md",
     "docs/bring-up.md",
     "docs/building.md",
+    "docs/nintendo-switch.md",
     "docs/doa3-audio.md",
     "docs/doa3-d3d-draw.md",
     "docs/doa3-fibers.md",
@@ -51,10 +57,12 @@
     "docs/x86_64-linux.md",
     "docs/signpath-artifact-configuration.xml",
     "docs/test-release.md",
+    "platform/android/**",
     "platform/linux/freedreno_vulkan_test.cpp",
     "platform/linux/tenshin_vk_probe.cpp",
     "platform/linux/thread_affinity.h",
     "platform/linux/vulkan_freedreno.h",
+    "platform/switch/**",
     "private/README.md",
     "recomp-runtime/**",
     "third_party/smaa",
@@ -223,6 +231,46 @@
       "path": "assets/icon/icon.png",
       "sha256": "0a9eb482d72f8356757829c9b03896cbeb2b9da4cd45890d2c9fddcf2720c66d",
       "reason": "The project icon at 1024x1024: project artwork depicting the game's characters, matching the banner. Artwork, not an extracted disc asset. Update the hash with the file."
+    },
+    {
+      "path": "assets/tenshin_gameplay.gif",
+      "sha256": "73649d526ce29b4c6f652ddb502e21a9335f42939d336ce718e395c335fbed97",
+      "reason": "README gameplay showcase GIF captured from a local native run of ProjectTenshin (16:9 widescreen combat). No game code, disc files, or extracted assets."
+    },
+    {
+      "path": "assets/tenshin_menu.gif",
+      "sha256": "755083a5dbaf96497b27c7ba4785f64255ccbb2414912b9a8bfa1bba0a2d13e7",
+      "reason": "README menu and character-select showcase GIF captured from a local native run of ProjectTenshin. No game code, disc files, or extracted assets."
+    },
+    {
+      "path": "platform/android/gradle/wrapper/gradle-wrapper.jar",
+      "sha256": "2db75c40782f5e8ba1fc278a5574bab070adccb2d21ca5a6e5ed840888448046",
+      "reason": "Official Gradle 8.11.1 wrapper launcher JAR for building the Android arm64-v8a APK. No game data."
+    },
+    {
+      "path": "platform/android/app/src/main/res/mipmap-mdpi/ic_launcher.png",
+      "sha256": "37437ba6c95aa623d55fa70c6ef3d3c0f7fd39590b4bde827036347528b65866",
+      "reason": "Android mdpi (48x48) launcher icon resized from assets/icon/icon.png. Artwork, not an extracted disc asset."
+    },
+    {
+      "path": "platform/android/app/src/main/res/mipmap-hdpi/ic_launcher.png",
+      "sha256": "4bc8a6aa36796bb46fcd942f1c1df4c180112ecf1a99e559fc416d825fb0322a",
+      "reason": "Android hdpi (72x72) launcher icon resized from assets/icon/icon.png. Artwork, not an extracted disc asset."
+    },
+    {
+      "path": "platform/android/app/src/main/res/mipmap-xhdpi/ic_launcher.png",
+      "sha256": "4869e1b8893335d1d70c7b5ec990e9efd7b0ff6e710db2defa46e74213dfb1c4",
+      "reason": "Android xhdpi (96x96) launcher icon resized from assets/icon/icon.png. Artwork, not an extracted disc asset."
+    },
+    {
+      "path": "platform/android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png",
+      "sha256": "9adbc3a0f6ccc5af0c100ea17d538f56cf5516baaed17bf79a8f81387f1aac74",
+      "reason": "Android xxhdpi (144x144) launcher icon resized from assets/icon/icon.png. Artwork, not an extracted disc asset."
+    },
+    {
+      "path": "platform/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png",
+      "sha256": "df3af80efbd62d2f660d72c2dcb90721fbeed1b90f9f61c5aadb7ecd37ec1c0b",
+      "reason": "Android xxxhdpi (192x192) launcher icon resized from assets/icon/icon.png. Artwork, not an extracted disc asset."
     }
   ]
 }

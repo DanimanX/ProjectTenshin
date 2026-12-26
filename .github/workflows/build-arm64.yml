@@ -96,7 +96,7 @@ jobs:
           else
             cat dist/notes-tail.md > dist/release-notes.md
           fi
-          TITLE="ProjectTenshin $TAG (Linux x86_64 + ARM64, Vulkan)"
+          TITLE="ProjectTenshin $TAG (Linux x86_64 + ARM64, Android, Nintendo Switch)"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" $FILES --clobber
             gh release edit "$TAG" --draft=false --latest --title "$TITLE" \
