@@ -26,7 +26,7 @@ extern "C" int recomp_runtime_test_entry(int argc, char **argv);
 #endif
 
 #ifndef TENSHIN_VERSION
-#define TENSHIN_VERSION "1.3.5"
+#define TENSHIN_VERSION "1.3.6"
 #endif
 
 namespace {

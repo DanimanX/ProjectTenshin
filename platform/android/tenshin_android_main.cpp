@@ -39,12 +39,13 @@
 #if defined(TENSHIN_ANDROID_HAS_RUNNER) || defined(TENSHIN_ANDROID_HAS_AOT)
 #define TENSHIN_ANDROID_BOOT_GAME 1
 extern "C" int recomp_runner_main(int argc, char **argv);
+extern "C" void recomp_d3d_presenter_set_android_window(SDL_Window *win);
 #else
 extern "C" int recomp_runtime_test_entry(int argc, char **argv);
 #endif
 
 #ifndef TENSHIN_VERSION
-#define TENSHIN_VERSION "1.3.5"
+#define TENSHIN_VERSION "1.3.6"
 #endif
 
 namespace {
@@ -468,6 +469,23 @@ int main(int argc, char **argv) {
     }
 #ifdef __ANDROID__
     __android_log_print(ANDROID_LOG_INFO, "ProjectTenshin", "Launching runner with xbe=%s", xbe.c_str());
+    // Pre-create the Vulkan SDL_Window right here on the real SDLThread OS stack
+    // (before any fiber_switch_arm64.S stack switch) so Android JNI GetNativeWindow never fails.
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
+        SDL_Window *pre_win = nullptr;
+        for (int i = 0; i < 100 && !pre_win; ++i) {
+            SDL_PumpEvents();
+            pre_win = SDL_CreateWindow("ProjectTenshin — Dead or Alive 3++", 1280, 720,
+                                       SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN);
+            if (!pre_win) SDL_Delay(20);
+        }
+        if (pre_win) {
+            recomp_d3d_presenter_set_android_window(pre_win);
+            __android_log_print(ANDROID_LOG_INFO, "ProjectTenshin", "Pre-created Vulkan SDL_Window=%p", (void *)pre_win);
+        } else {
+            __android_log_print(ANDROID_LOG_ERROR, "ProjectTenshin", "Pre-create SDL_Window failed: %s", SDL_GetError());
+        }
+    }
 #endif
     projecttenshin::host::pin_guest_thread_performance_cluster();
     std::vector<std::string> owned = {"doa3_android", "--xbe", xbe};

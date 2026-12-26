@@ -3166,6 +3166,14 @@ static void saveScreenshot(RecompD3dPresenter *presenter, SDL_GPUCommandBuffer *
 
 extern "C" {
 
+#ifdef __ANDROID__
+static SDL_Window *g_android_precreated_window = nullptr;
+extern "C" void recomp_d3d_presenter_set_android_window(SDL_Window *win)
+{
+    g_android_precreated_window = win;
+}
+#endif
+
 RecompD3dPresenterError recomp_d3d_presenter_create(
     const RecompD3dPresenterConfig *config,
     RecompD3dPresenter **presenter)
@@ -3253,10 +3261,13 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
 #endif
 #ifdef __ANDROID__
     SDL_WindowFlags win_flags = SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN;
-    SDL_Window *window = nullptr;
+    SDL_Window *window = g_android_precreated_window;
     bool claimed = false;
-    // Wait up to 4 seconds for Android SurfaceView's surfaceCreated() after SAF picker returns.
-    for (int attempt = 0; attempt < 200; ++attempt) {
+    if (window != nullptr) {
+        claimed = SDL_ClaimWindowForGPUDevice(device, window);
+    }
+    // Fallback if window was not pre-created on SDLThread.
+    for (int attempt = 0; !claimed && attempt < 200; ++attempt) {
         SDL_PumpEvents();
         window = SDL_CreateWindow("ProjectTenshin — Dead or Alive 3++", win_w, win_h, win_flags);
         if (window && SDL_ClaimWindowForGPUDevice(device, window)) {
