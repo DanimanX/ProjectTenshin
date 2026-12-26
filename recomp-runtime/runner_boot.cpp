@@ -26,6 +26,9 @@ extern "C" {
 #include "runtime.h"
 #include "stop_report.h"
 #include "xbox_memory_layout.h"
+#ifdef RECOMP_X86_JIT
+#include "x86_jit_engine.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -202,6 +205,16 @@ void bootGuest()
     recomp_runtime_init(&region, 1u, nullptr, 0u, nullptr, 0u);
     recomp_runtime_set_lookup(recomp_program_lookup);
     recomp_runtime.registers.esp = kStackTop;
+#ifdef RECOMP_X86_JIT
+    if (recomp_jit_init(
+            bootConfig.ram,
+            kRamSize,
+            xbe.selectedKernelThunkAddress,
+            xbe.kernelThunks.size()) != 0) {
+        std::cerr << "recomp runner: x86-32 JIT engine initialization failed\n";
+        std::exit(2);
+    }
+#endif
     /* Both sides must compute the same frames from the same pads. */
     recomp_xapi_deterministic = bootConfig.deterministic || recomp_netplay_session_enabled();
     recomp_xapi_fast_forward = recomp_doa3_boot_fast_forward;

@@ -11,10 +11,10 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-VERSION="${TENSHIN_VERSION:-1.3.1}"
+VERSION="${TENSHIN_VERSION:-1.3.2}"
 VERSION="${VERSION#v}"
 VCODE="$(echo "$VERSION" | awk -F. '{printf "%d", $1*10000 + $2*100 + $3}')"
-[ "$VCODE" -gt 0 ] || VCODE=10301
+[ "$VCODE" -gt 0 ] || VCODE=10302
 
 SDL3_VER="3.4.12"
 SDL3_SHA="f07b958a9ac5020fb7a44cadb957f658b2149c3c8abb4f63145fac9303249db7"
