@@ -65,7 +65,15 @@ jobs:
           stub = Path("/tmp/tenshin-aot-stub")
           stub.mkdir(parents=True, exist_ok=True)
           (stub / "recomp_funcs.h").write_text("#ifndef RECOMP_FUNCS_H\n#define RECOMP_FUNCS_H\nvoid sub_00010000(void);\n#endif\n")
-          (stub / "recomp_0000.c").write_text('#include "recomp_funcs.h"\nvoid sub_00010000(void) {}\n')
+          gen_syms = [
+              "sub_00169150_gen", "sub_00168DE0_gen", "sub_0002A540_gen",
+              "sub_000C8010_gen", "sub_000C83A0_gen", "sub_000C7FC0_gen",
+              "sub_000559F0_gen", "sub_0006D140_gen", "sub_000D0060_gen",
+          ]
+          (stub / "recomp_0000.c").write_text(
+              '#include "recomp_funcs.h"\nvoid sub_00010000(void) {}\n'
+              + "".join(f"void {s}(void) {{}}\n" for s in gen_syms)
+          )
           (stub / "recomp_dispatch.c").write_text('#include "runtime.h"\nRecompFunction recomp_lookup(uint32_t a) { (void)a; return NULL; }\n')
           members = [stub / "recomp_0000.c", stub / "recomp_dispatch.c", stub / "recomp_funcs.h"]
           manifest = "".join(f"{p.name}\t{p.stat().st_size}\t{hashlib.sha256(p.read_bytes()).hexdigest()}\n" for p in members)
