@@ -23,6 +23,7 @@
 #include "thread_affinity.h"
 #include "vulkan_freedreno.h"
 #include "touch_pad.h"
+#include "xiso_extract.h"
 
 #include <algorithm>
 #include <chrono>
@@ -43,7 +44,7 @@ extern "C" int recomp_runtime_test_entry(int argc, char **argv);
 #endif
 
 #ifndef TENSHIN_VERSION
-#define TENSHIN_VERSION "1.2.0"
+#define TENSHIN_VERSION "1.3.1"
 #endif
 
 namespace {
@@ -212,6 +213,7 @@ std::string findImportedXbe(const std::string &disc_dir) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::is_directory(disc_dir, ec)) return {};
+    std::string iso_candidate;
     for (const auto &entry : fs::recursive_directory_iterator(disc_dir, ec)) {
         if (!entry.is_regular_file(ec)) continue;
         std::string name = entry.path().filename().string();
@@ -220,6 +222,27 @@ std::string findImportedXbe(const std::string &disc_dir) {
         }
         if (name == "default.xbe") {
             return entry.path().string();
+        }
+        if (iso_candidate.empty() && name.size() > 4 &&
+            name.substr(name.size() - 4) == ".iso") {
+            iso_candidate = entry.path().string();
+        }
+    }
+    // On-the-fly XISO extraction if the user dropped a raw .iso into disc/
+    if (!iso_candidate.empty() && recomp_xiso_probe(iso_candidate.c_str(), nullptr)) {
+        const RecompXisoResult r = recomp_xiso_extract(
+            iso_candidate.c_str(), disc_dir.c_str(), nullptr, nullptr);
+        if (r.ok) {
+            for (const auto &entry : fs::recursive_directory_iterator(disc_dir, ec)) {
+                if (!entry.is_regular_file(ec)) continue;
+                std::string name = entry.path().filename().string();
+                for (char &c : name) {
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                }
+                if (name == "default.xbe") {
+                    return entry.path().string();
+                }
+            }
         }
     }
     return {};

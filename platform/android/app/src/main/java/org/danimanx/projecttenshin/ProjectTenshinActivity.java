@@ -25,6 +25,7 @@ import org.libsdl.app.SDLActivity;
 
 public class ProjectTenshinActivity extends SDLActivity {
     private static final int REQ_PICK_DISC_TREE = 5001;
+    private static final int REQ_PICK_ISO_FILE = 5002;
 
     // Async SAF picker states polled from C++ without blocking SDLThread
     private static final int PICK_IDLE = 0;
@@ -148,9 +149,22 @@ public class ProjectTenshinActivity extends SDLActivity {
             .setTitle(title)
             .setMessage(message)
             .setCancelable(false)
-            .setPositiveButton("Choose Folder", (d, w) -> launchFolderPicker())
+            .setPositiveButton("Choose ISO File", (d, w) -> launchIsoPicker())
+            .setNeutralButton("Choose Folder", (d, w) -> launchFolderPicker())
             .setNegativeButton("Cancel", (d, w) -> finishDiscPick("", "Import cancelled.", false))
             .show();
+    }
+
+    private void launchIsoPicker() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivityForResult(intent, REQ_PICK_ISO_FILE);
+        } catch (Exception e) {
+            finishDiscPick("", "ISO picker unavailable: " + e.getMessage(), false);
+        }
     }
 
     private void launchFolderPicker() {
@@ -181,6 +195,14 @@ public class ProjectTenshinActivity extends SDLActivity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_PICK_ISO_FILE) {
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                finishDiscPick("", "No ISO selected.", false);
+                return;
+            }
+            extractIsoFromUri(data.getData());
+            return;
+        }
         if (requestCode == REQ_PICK_DISC_TREE) {
             if (resultCode != RESULT_OK || data == null || data.getData() == null) {
                 finishDiscPick("", "No folder selected.", false);
@@ -239,13 +261,81 @@ public class ProjectTenshinActivity extends SDLActivity {
         return false;
     }
 
-    private static boolean hasIsoFile(List<DocItem> items) {
+    private static DocItem findIsoItem(List<DocItem> items) {
         for (DocItem it : items) {
             if (it.relPath.toLowerCase(Locale.US).endsWith(".iso")) {
-                return true;
+                return it;
             }
         }
-        return false;
+        return null;
+    }
+
+    private void extractIsoFromUri(Uri isoUri) {
+        final int pad = (int) (20 * getResources().getDisplayMetrics().density);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(pad, pad, pad, pad);
+
+        final TextView statusText = new TextView(this);
+        statusText.setText("Reading Xbox XISO header...");
+        box.addView(statusText);
+
+        final ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setIndeterminate(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = pad / 2;
+        box.addView(bar, lp);
+
+        final AlertDialog progressDlg = new AlertDialog.Builder(this)
+            .setTitle("Extracting Dead or Alive 3 ISO")
+            .setView(box)
+            .setCancelable(false)
+            .create();
+        progressDlg.show();
+
+        new Thread(() -> {
+            try {
+                File discDir = getDiscDir();
+                runOnUiThread(() -> {
+                    bar.setIndeterminate(false);
+                    bar.setMax(1000);
+                    bar.setProgress(0);
+                });
+                String xbePath = XisoExtractor.extractFromUri(
+                    getContentResolver(), isoUri, discDir,
+                    (done, total, bytesDone, bytesTotal, currentFile) -> {
+                        final int pct = bytesTotal > 0L
+                            ? (int) Math.min(1000L, (bytesDone * 1000L) / bytesTotal)
+                            : (total > 0 ? (done * 1000) / total : 0);
+                        final long curMB = bytesDone / (1024L * 1024L);
+                        final long totMB = Math.max(1L, bytesTotal / (1024L * 1024L));
+                        runOnUiThread(() -> {
+                            bar.setProgress(pct);
+                            statusText.setText(String.format(Locale.US,
+                                "Extracting (%d/%d): %s\n%d MB / %d MB",
+                                done, total, currentFile, curMB, totMB));
+                        });
+                    });
+                final String finalPath = xbePath;
+                runOnUiThread(() -> {
+                    progressDlg.dismiss();
+                    applyImmersiveMode();
+                    if (finalPath.isEmpty()) {
+                        finishDiscPick("", "ISO extracted, but default.xbe was not found.", false);
+                    } else {
+                        finishDiscPick(finalPath, "Extracted ISO: " + finalPath, true);
+                    }
+                });
+            } catch (Exception e) {
+                final String err = e.getMessage() != null ? e.getMessage() : e.toString();
+                runOnUiThread(() -> {
+                    progressDlg.dismiss();
+                    applyImmersiveMode();
+                    finishDiscPick("", "ISO extraction failed: " + err, false);
+                });
+            }
+        }, "ProjectTenshinIsoExtract").start();
     }
 
     private void copyDiscFromTree(Uri treeUri) {
@@ -279,22 +369,22 @@ public class ProjectTenshinActivity extends SDLActivity {
                 collectTreeFiles(treeUri, rootDocId, "", 0, files);
 
                 if (!hasDefaultXbe(files)) {
-                    final boolean foundIso = hasIsoFile(files);
+                    final DocItem isoItem = findIsoItem(files);
+                    if (isoItem != null) {
+                        runOnUiThread(() -> {
+                            progressDlg.dismiss();
+                            extractIsoFromUri(isoItem.uri);
+                        });
+                        return;
+                    }
                     runOnUiThread(() -> {
                         progressDlg.dismiss();
                         applyImmersiveMode();
-                        String msg = foundIso
-                            ? "Raw .iso detected: extract default.xbe + .afs with extract-xiso, and build a local AOT APK with TENSHIN_DISC."
-                            : "No default.xbe found in the selected folder.";
+                        String msg = "No default.xbe or .iso found in the selected folder.";
                         new AlertDialog.Builder(ProjectTenshinActivity.this)
-                            .setTitle(foundIso ? "Extracted DOA3 Folder Required" : "DOA3 Disc Not Found")
-                            .setMessage(foundIso
-                                ? "A raw Xbox .iso was found in this folder.\n\n"
-                                  + "1. ProjectTenshin runs Dead or Alive 3 via AOT static recompilation (no x86 interpreter).\n"
-                                  + "2. Extract your legal DOA3 ISO (default.xbe + .afs files) or build your personal AOT APK locally:\n"
-                                  + "   TENSHIN_DISC=/path/to/doa3.iso platform/android/build_apk.sh"
-                                : "No default.xbe file was found in the selected folder.\n\n"
-                                  + "Select your extracted Dead or Alive 3 disc folder containing default.xbe.")
+                            .setTitle("DOA3 Disc Not Found")
+                            .setMessage("No default.xbe or Xbox .iso file was found in the selected folder.\n\n"
+                                + "Select either your Dead or Alive 3 .iso image or extracted disc folder.")
                             .setPositiveButton("OK", (d, w) -> finishDiscPick("", msg, false))
                             .setCancelable(false)
                             .show();

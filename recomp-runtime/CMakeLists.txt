@@ -961,6 +961,7 @@ if(ANDROID)
         add_library(tenshin_android SHARED
             ../platform/android/tenshin_android_main.cpp
             ../platform/android/touch_pad.cpp
+            xiso_extract.cpp
             d3d_presenter_sdl_gpu.cpp
             overlay_sdl_gpu.cpp)
         target_compile_definitions(tenshin_android PRIVATE
@@ -979,6 +980,7 @@ if(ANDROID)
         add_library(tenshin_android SHARED
             ../platform/android/tenshin_android_main.cpp
             ../platform/android/touch_pad.cpp
+            xiso_extract.cpp
             ${_recomp_runtime_test_sources}
             win32_compat.c
             ${RECOMP_FIBER_ASM})
@@ -1005,7 +1007,8 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
         set_property(SOURCE runner.cpp APPEND PROPERTY COMPILE_DEFINITIONS RECOMP_RUNNER_EMBEDDED)
         add_executable(projecttenshin_switch
             ../platform/switch/tenshin_switch_main.cpp
-            ../platform/switch/switch_runtime_bridge.cpp)
+            ../platform/switch/switch_runtime_bridge.cpp
+            xiso_extract.cpp)
         target_compile_definitions(projecttenshin_switch PRIVATE
             TENSHIN_SWITCH_HAS_AOT=1
             TENSHIN_VERSION="${RECOMP_APP_VERSION}")
@@ -1013,6 +1016,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
     else()
         add_executable(projecttenshin_switch
             ../platform/switch/tenshin_switch_main.cpp
+            xiso_extract.cpp
             ${_recomp_runtime_test_sources}
             win32_compat.c
             ${RECOMP_FIBER_ASM})
@@ -1125,6 +1129,9 @@ if(WIN32)
     target_link_libraries(recomp_sha_test PRIVATE bcrypt)
 endif()
 add_test(NAME recomp-runtime-sha COMMAND recomp_sha_test)
+
+add_executable(recomp_xiso_extract_test xiso_extract.cpp xiso_extract_test.cpp)
+add_test(NAME recomp-runtime-xiso-extract COMMAND recomp_xiso_extract_test)
 
 add_executable(recomp_d3d_presenter_capture_test
     d3d_presenter_capture.cpp d3d_presenter_capture_test.cpp)

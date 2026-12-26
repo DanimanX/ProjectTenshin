@@ -5,6 +5,7 @@
 #include <SDL2/SDL.h>
 
 #include "switch_vk.h"
+#include "xiso_extract.h"
 
 #include <algorithm>
 #include <chrono>
@@ -25,7 +26,7 @@ extern "C" int recomp_runtime_test_entry(int argc, char **argv);
 #endif
 
 #ifndef TENSHIN_VERSION
-#define TENSHIN_VERSION "1.2.0"
+#define TENSHIN_VERSION "1.3.1"
 #endif
 
 namespace {
@@ -238,21 +239,32 @@ int main(int argc, char **argv) {
     bool vk_active = false;
 #ifdef TENSHIN_SWITCH_HAS_AOT
     // BYOD AOT Nintendo Switch NRO: locate default.xbe in sdmc:/switch/ProjectTenshin/disc/
-    // and launch the statically recompiled AArch64 DOA3 runner on Turbo Switch Vulkan.
+    // (or extract an Xbox .iso on the fly if only a .iso is present), then launch DOA3.
     {
-        std::string xbe;
-        std::error_code ec;
-        if (std::filesystem::is_directory(disc_dir, ec)) {
-            for (const auto &entry : std::filesystem::directory_iterator(disc_dir, ec)) {
-                if (!entry.is_regular_file()) continue;
+        auto findXbeOrIso = [](const std::string &dir, std::string &iso_out) -> std::string {
+            std::error_code lec;
+            if (!std::filesystem::is_directory(dir, lec)) return {};
+            for (const auto &entry : std::filesystem::directory_iterator(dir, lec)) {
+                if (!entry.is_regular_file(lec)) continue;
                 std::string fn = entry.path().filename().string();
                 std::transform(fn.begin(), fn.end(), fn.begin(), [](unsigned char c) {
                     return static_cast<char>(std::tolower(c));
                 });
-                if (fn == "default.xbe") {
-                    xbe = entry.path().string();
-                    break;
+                if (fn == "default.xbe") return entry.path().string();
+                if (iso_out.empty() && fn.size() > 4 && fn.substr(fn.size() - 4) == ".iso") {
+                    iso_out = entry.path().string();
                 }
+            }
+            return {};
+        };
+        std::string iso_path;
+        std::string xbe = findXbeOrIso(disc_dir, iso_path);
+        if (xbe.empty() && !iso_path.empty() && recomp_xiso_probe(iso_path.c_str(), nullptr)) {
+            const RecompXisoResult r = recomp_xiso_extract(
+                iso_path.c_str(), disc_dir.c_str(), nullptr, nullptr);
+            if (r.ok) {
+                std::string unused_iso;
+                xbe = findXbeOrIso(disc_dir, unused_iso);
             }
         }
         if (!xbe.empty()) {

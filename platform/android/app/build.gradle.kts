@@ -2,8 +2,8 @@ plugins {
     id("com.android.application")
 }
 
-val tenshinVersionName = (project.findProperty("tenshinVersionName") as String?) ?: "1.2.0"
-val tenshinVersionCode = ((project.findProperty("tenshinVersionCode") as String?) ?: "10200").toInt()
+val tenshinVersionName = (project.findProperty("tenshinVersionName") as String?) ?: "1.3.1"
+val tenshinVersionCode = ((project.findProperty("tenshinVersionCode") as String?) ?: "10301").toInt()
 val tenshinSdl3Src = (project.findProperty("tenshinSdl3Src") as String?)
     ?: System.getenv("TENSHIN_SDL3_SRC")
     ?: file("../../build-android/SDL3-3.4.12").absolutePath
