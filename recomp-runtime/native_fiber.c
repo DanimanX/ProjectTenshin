@@ -246,7 +246,9 @@ bool recomp_native_fiber_state_restore(void *handle, const RecompNativeFiberStat
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#if !defined(__SWITCH__)
+#if defined(__SWITCH__)
+#include <malloc.h>
+#else
 #include <sys/mman.h>
 #endif
 #include <unistd.h>
@@ -278,7 +280,7 @@ void *recomp_native_fiber_create(LPFIBER_START_ROUTINE entry, void *parameter)
 {
 #if defined(__SWITCH__)
     const size_t stack_size = 0x100000u;
-    void *stack = aligned_alloc(0x1000u, stack_size);
+    void *stack = memalign(0x1000u, stack_size);
     RecompNativeFiber *fiber;
 
     if (stack == NULL) return NULL;

@@ -15,6 +15,12 @@
 #include <pthread_time.h>
 #define TIME_UTC 1
 #define timespec_get(ts, base) (clock_gettime(CLOCK_REALTIME, (ts)) == 0 ? (base) : 0)
+#elif (defined(__ANDROID__) && __ANDROID_API__ < 29) || defined(__SWITCH__)
+/* Android Bionic added timespec_get in API 29; devkitA64 newlib uses clock_gettime. */
+#ifndef TIME_UTC
+#define TIME_UTC 1
+#endif
+#define timespec_get(ts, base) (clock_gettime(CLOCK_REALTIME, (ts)) == 0 ? (base) : 0)
 #endif
 
 enum {

@@ -365,9 +365,9 @@ int main(int argc, char **argv) {
             drawText(fb, 60, 232, line, vk_active ? kLime : kRed, 2);
 
             std::snprintf(line, sizeof(line), "VULKAN API:   %u.%u.%u   SWAPCHAIN: %ux%u   PRESENT: %s",
-                          VK_VERSION_MAJOR(vk_caps.api_version),
-                          VK_VERSION_MINOR(vk_caps.api_version),
-                          VK_VERSION_PATCH(vk_caps.api_version),
+                          (vk_caps.api_version >> 22) & 0x7Fu,
+                          (vk_caps.api_version >> 12) & 0x3FFu,
+                          vk_caps.api_version & 0xFFFu,
                           vk_caps.swapchain_w, vk_caps.swapchain_h,
                           vk_active ? "NVK VI SURFACE" : "SDL2 FALLBACK");
             drawText(fb, 60, 266, line, kWhite, 2);

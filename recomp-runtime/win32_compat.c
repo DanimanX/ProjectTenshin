@@ -12,6 +12,9 @@
 #include <sys/file.h>
 #include <sys/xattr.h>
 #endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
 
 typedef struct RecompWin32FileLock {
     uint64_t offset;
