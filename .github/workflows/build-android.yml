@@ -47,7 +47,7 @@ jobs:
           if [ "$REF_TYPE" = "tag" ]; then
             VER="${REF_NAME#v}"
           else
-            VER="1.3.3"
+            VER="1.3.4"
           fi
           export TENSHIN_VERSION="$VER"
           chmod +x platform/android/build_apk.sh platform/android/gradlew tools/build-android-game.sh

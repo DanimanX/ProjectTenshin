@@ -3251,6 +3251,26 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     // As with Direct3D 11, a scaled window covers the primary screen.
     fullscreen = fullscreen || scale != 1.0f;
 #endif
+#ifdef __ANDROID__
+    SDL_WindowFlags win_flags = SDL_WINDOW_VULKAN | SDL_WINDOW_FULLSCREEN;
+    SDL_Window *window = nullptr;
+    bool claimed = false;
+    // Wait up to 4 seconds for Android SurfaceView's surfaceCreated() after SAF picker returns.
+    for (int attempt = 0; attempt < 200; ++attempt) {
+        SDL_PumpEvents();
+        window = SDL_CreateWindow("ProjectTenshin — Dead or Alive 3++", win_w, win_h, win_flags);
+        if (window && SDL_ClaimWindowForGPUDevice(device, window)) {
+            claimed = true;
+            break;
+        }
+        if (window) {
+            SDL_DestroyWindow(window);
+            window = nullptr;
+        }
+        SDL_Delay(20);
+    }
+    if (!claimed) {
+#else
     SDL_WindowFlags win_flags = SDL_WINDOW_RESIZABLE;
     if (headless) {
         win_flags |= SDL_WINDOW_HIDDEN;
@@ -3261,6 +3281,7 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     SDL_Window *window = SDL_CreateWindow(
         "ProjectTenshin — Dead or Alive 3++", win_w, win_h, win_flags);
     if (!window || !SDL_ClaimWindowForGPUDevice(device, window)) {
+#endif
         std::fprintf(stderr, "[presenter] SDL create/claim window failed: %s\n", SDL_GetError());
         if (window) SDL_DestroyWindow(window);
         SDL_DestroyGPUDevice(device);
