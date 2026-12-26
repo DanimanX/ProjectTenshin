@@ -241,10 +241,10 @@ bool recomp_input_host_sample(uint32_t port, RecompInputGamepad *gamepad)
 
     const HidAnalogStickState ls = padGetStickPos(&g_pads[port], 0);
     const HidAnalogStickState rs = padGetStickPos(&g_pads[port], 1);
-    gamepad->left_x = static_cast<int16_t>(ls.x);
-    gamepad->left_y = static_cast<int16_t>(ls.y);
-    gamepad->right_x = static_cast<int16_t>(rs.x);
-    gamepad->right_y = static_cast<int16_t>(rs.y);
+    gamepad->thumb_lx = static_cast<int16_t>(ls.x);
+    gamepad->thumb_ly = static_cast<int16_t>(ls.y);
+    gamepad->thumb_rx = static_cast<int16_t>(rs.x);
+    gamepad->thumb_ry = static_cast<int16_t>(rs.y);
 
     const uint16_t stick_clicks = buttons & (kXboxLThumb | kXboxRThumb);
     if (g_combo_hook != nullptr && g_combo_hook(port, gamepad)) {

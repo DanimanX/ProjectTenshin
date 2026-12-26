@@ -40,8 +40,8 @@ void recomp_input_host_set_touch_state(
     if (analog != NULL) {
         memcpy(touch_pad_state.analog_buttons, analog, RECOMP_INPUT_ANALOG_BUTTON_COUNT);
     }
-    touch_pad_state.left_x = left_x;
-    touch_pad_state.left_y = left_y;
+    touch_pad_state.thumb_lx = left_x;
+    touch_pad_state.thumb_ly = left_y;
     touch_pad_active = buttons != 0u || left_x != 0 || left_y != 0;
     if (!touch_pad_active && analog != NULL) {
         for (unsigned i = 0; i < RECOMP_INPUT_ANALOG_BUTTON_COUNT; ++i) {
@@ -526,8 +526,8 @@ static bool sample(uint32_t port, RecompInputGamepad *gamepad, uint16_t *stick_c
                 gamepad->analog_buttons[i] = touch_pad_state.analog_buttons[i];
             }
         }
-        if (touch_pad_state.left_x != 0) gamepad->left_x = touch_pad_state.left_x;
-        if (touch_pad_state.left_y != 0) gamepad->left_y = touch_pad_state.left_y;
+        if (touch_pad_state.thumb_lx != 0) gamepad->thumb_lx = touch_pad_state.thumb_lx;
+        if (touch_pad_state.thumb_ly != 0) gamepad->thumb_ly = touch_pad_state.thumb_ly;
     }
     *stick_clicks = gamepad->buttons & (XBOX_LEFT_THUMB | XBOX_RIGHT_THUMB);
     if (combo_hook != NULL) withhold_for_combo(port, gamepad);

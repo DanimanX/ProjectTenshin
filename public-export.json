@@ -98,6 +98,7 @@
     "tools/test_build_game.py",
     "tools/update.py",
     "tools/test_update.py",
+    "tools/verify_switch_aot.py",
     "tools/xbe_info.py",
     "tools/xboxrecomp",
     "tools/dsp_bench/**",
