@@ -61,9 +61,9 @@ RecompInputPulseSource inputPulseSource;
 std::uint32_t inputFrame;
 #endif
 
-namespace {
-
 extern "C" const char *recomp_disc_root_path;
+
+namespace {
 
 #if defined(_WIN32) && defined(RECOMP_FULL_PROGRAM)
 BOOL WINAPI handleConsoleControl(DWORD event)
