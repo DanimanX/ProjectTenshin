@@ -331,6 +331,108 @@ bool isSwizzledTextureFormat(uint32_t format_byte)
            format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8;
 }
 
+// Software DXT1 (BC1) / DXT3 (BC2) / DXT5 (BC3) -> B8G8R8A8_UNORM fallback for
+// ARM Mali (MediaTek Dimensity/Helio, Exynos, Tensor) and PowerVR Vulkan GPUs
+// that do not advertise textureCompressionBC. Zero overhead on Adreno/desktop.
+void decodeDxtMipToBgra8(uint32_t format_byte, const uint8_t *src,
+                         uint8_t *dst, uint32_t width, uint32_t height)
+{
+    const uint32_t blocks_x = (width + 3u) / 4u;
+    const uint32_t blocks_y = (height + 3u) / 4u;
+    const uint32_t block_bytes = (format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1) ? 8u : 16u;
+
+    for (uint32_t by = 0u; by < blocks_y; ++by) {
+        for (uint32_t bx = 0u; bx < blocks_x; ++bx) {
+            const uint8_t *blk = src + (static_cast<size_t>(by) * blocks_x + bx) * block_bytes;
+            const uint8_t *cblk = (format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1) ? blk : (blk + 8u);
+
+            const uint16_t c0 = static_cast<uint16_t>(cblk[0] | (cblk[1] << 8));
+            const uint16_t c1 = static_cast<uint16_t>(cblk[2] | (cblk[3] << 8));
+
+            uint8_t palette[4][4];
+            const auto unpack565 = [](uint16_t c, uint8_t out[4]) {
+                const uint8_t r5 = static_cast<uint8_t>((c >> 11) & 31u);
+                const uint8_t g6 = static_cast<uint8_t>((c >> 5) & 63u);
+                const uint8_t b5 = static_cast<uint8_t>(c & 31u);
+                out[0] = static_cast<uint8_t>((b5 << 3) | (b5 >> 2)); // B
+                out[1] = static_cast<uint8_t>((g6 << 2) | (g6 >> 4)); // G
+                out[2] = static_cast<uint8_t>((r5 << 3) | (r5 >> 2)); // R
+                out[3] = 255u;                                        // A
+            };
+            unpack565(c0, palette[0]);
+            unpack565(c1, palette[1]);
+
+            if (format_byte != RECOMP_D3D_TEXTURE_FORMAT_DXT1 || c0 > c1) {
+                for (int ch = 0; ch < 3; ++ch) {
+                    palette[2][ch] = static_cast<uint8_t>((2u * palette[0][ch] + palette[1][ch] + 1u) / 3u);
+                    palette[3][ch] = static_cast<uint8_t>((palette[0][ch] + 2u * palette[1][ch] + 1u) / 3u);
+                }
+                palette[2][3] = 255u;
+                palette[3][3] = 255u;
+            } else {
+                for (int ch = 0; ch < 3; ++ch) {
+                    palette[2][ch] = static_cast<uint8_t>((palette[0][ch] + palette[1][ch]) >> 1);
+                    palette[3][ch] = 0u;
+                }
+                palette[2][3] = 255u;
+                palette[3][3] = 0u;
+            }
+
+            uint8_t alpha_lut[8]{};
+            uint64_t alpha_bits = 0u;
+            if (format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT5) {
+                const uint8_t a0 = blk[0];
+                const uint8_t a1 = blk[1];
+                alpha_lut[0] = a0;
+                alpha_lut[1] = a1;
+                if (a0 > a1) {
+                    for (int k = 1; k <= 6; ++k) {
+                        alpha_lut[k + 1] = static_cast<uint8_t>(((7 - k) * a0 + k * a1 + 3) / 7);
+                    }
+                } else {
+                    for (int k = 1; k <= 4; ++k) {
+                        alpha_lut[k + 1] = static_cast<uint8_t>(((5 - k) * a0 + k * a1 + 2) / 5);
+                    }
+                    alpha_lut[6] = 0u;
+                    alpha_lut[7] = 255u;
+                }
+                for (int b = 0; b < 6; ++b) {
+                    alpha_bits |= static_cast<uint64_t>(blk[2 + b]) << (8 * b);
+                }
+            }
+
+            const uint32_t cidx = static_cast<uint32_t>(cblk[4]) |
+                                  (static_cast<uint32_t>(cblk[5]) << 8) |
+                                  (static_cast<uint32_t>(cblk[6]) << 16) |
+                                  (static_cast<uint32_t>(cblk[7]) << 24);
+
+            for (uint32_t py = 0u; py < 4u; ++py) {
+                const uint32_t y = by * 4u + py;
+                if (y >= height) break;
+                uint8_t *row = dst + static_cast<size_t>(y) * width * 4u;
+                for (uint32_t px = 0u; px < 4u; ++px) {
+                    const uint32_t x = bx * 4u + px;
+                    if (x >= width) break;
+                    const uint32_t p = py * 4u + px;
+                    const uint32_t ci = (cidx >> (p * 2u)) & 3u;
+                    uint8_t a = palette[ci][3];
+                    if (format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT3) {
+                        const uint8_t nib = (blk[p >> 1u] >> ((p & 1u) * 4u)) & 0x0fu;
+                        a = static_cast<uint8_t>(nib | (nib << 4));
+                    } else if (format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT5) {
+                        a = alpha_lut[(alpha_bits >> (p * 3u)) & 7u];
+                    }
+                    uint8_t *out = row + static_cast<size_t>(x) * 4u;
+                    out[0] = palette[ci][0];
+                    out[1] = palette[ci][1];
+                    out[2] = palette[ci][2];
+                    out[3] = a;
+                }
+            }
+        }
+    }
+}
+
 struct QueuedDraw {
     SDL_GPUGraphicsPipeline *pipeline = nullptr;
     uint32_t vertex_offset = 0;
@@ -544,6 +646,9 @@ struct RecompD3dPresenter {
     bool backbuffer_resolved = false;
     SDL_GPUTextureFormat depth_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT;
     bool a8_supported = true;
+    bool bc1_supported = true;
+    bool bc2_supported = true;
+    bool bc3_supported = true;
     bool simple_water = false;
 
     /* Modern water reads the scene drawn before it: a color copy taken at
@@ -1198,7 +1303,11 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
     }
 
     const bool expand_a8 = desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8 && !presenter->a8_supported;
-    const SDL_GPUTextureFormat format = (linear_bgra || expand_a8)
+    const bool decompress_dxt =
+        (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1 && !presenter->bc1_supported) ||
+        (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT3 && !presenter->bc2_supported) ||
+        (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT5 && !presenter->bc3_supported);
+    const SDL_GPUTextureFormat format = (linear_bgra || expand_a8 || decompress_dxt)
         ? SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM : hostTextureFormat(desc.format_byte);
     if (format == SDL_GPU_TEXTUREFORMAT_INVALID || draw.texture_bytes == nullptr ||
         draw.texture_byte_count == 0u || (desc.linear && !linear_bgra)) {
@@ -1209,7 +1318,34 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
     const void *upload_bytes = draw.texture_bytes;
     uint32_t upload_size = draw.texture_byte_count;
 
-    if (linear_bgra) {
+    if (decompress_dxt) {
+        size_t total_bgra = 0u;
+        {
+            uint32_t cw = desc.width, ch = desc.height;
+            for (uint32_t lvl = 0u; lvl < levels; ++lvl) {
+                total_bgra += static_cast<size_t>(cw) * ch * 4u;
+                cw = cw > 1u ? cw / 2u : 1u;
+                ch = ch > 1u ? ch / 2u : 1u;
+            }
+        }
+        unswizzled.resize(total_bgra);
+        const uint32_t block_bytes = (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1) ? 8u : 16u;
+        const auto *src_all = static_cast<const uint8_t *>(draw.texture_bytes);
+        uint32_t cw = desc.width, ch = desc.height;
+        size_t src_off = 0u, dst_off = 0u;
+        for (uint32_t lvl = 0u; lvl < levels; ++lvl) {
+            const size_t mip_src_bytes =
+                static_cast<size_t>((cw + 3u) / 4u) * ((ch + 3u) / 4u) * block_bytes;
+            if (src_off + mip_src_bytes > draw.texture_byte_count) break;
+            decodeDxtMipToBgra8(desc.format_byte, src_all + src_off, unswizzled.data() + dst_off, cw, ch);
+            src_off += mip_src_bytes;
+            dst_off += static_cast<size_t>(cw) * ch * 4u;
+            cw = cw > 1u ? cw / 2u : 1u;
+            ch = ch > 1u ? ch / 2u : 1u;
+        }
+        upload_bytes = unswizzled.data();
+        upload_size = static_cast<uint32_t>(unswizzled.size());
+    } else if (linear_bgra) {
         const size_t packed_size = static_cast<size_t>(desc.width) * desc.height * 4u;
         unswizzled.resize(packed_size);
         const auto *src = static_cast<const uint8_t *>(draw.texture_bytes);
@@ -1285,7 +1421,7 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
         SDL_GPUCommandBuffer *cmdbuf = getCommandBuffer(presenter);
         SDL_GPUCopyPass *cpass = SDL_BeginGPUCopyPass(cmdbuf);
         if (cpass) {
-            if (compressed) {
+            if (compressed && !decompress_dxt) {
                 const uint32_t block_bytes = (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1) ? 8u : 16u;
                 uint32_t cur_w = desc.width, cur_h = desc.height, cur_offset = 0u;
                 for (uint32_t lvl = 0; lvl < levels; ++lvl) {
@@ -1295,6 +1431,17 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
 
                     uint32_t row_pitch = ((cur_w + 3u) / 4u) * block_bytes;
                     cur_offset += row_pitch * ((cur_h + 3u) / 4u);
+                    cur_w = cur_w > 1u ? cur_w / 2u : 1u;
+                    cur_h = cur_h > 1u ? cur_h / 2u : 1u;
+                }
+            } else if (decompress_dxt) {
+                uint32_t cur_w = desc.width, cur_h = desc.height, cur_offset = 0u;
+                for (uint32_t lvl = 0; lvl < levels; ++lvl) {
+                    SDL_GPUTextureTransferInfo src_info{tbuf, cur_offset, cur_w, cur_h};
+                    SDL_GPUTextureRegion dst_reg{gpu_tex, lvl, 0, 0, 0, 0, cur_w, cur_h, 1};
+                    SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
+
+                    cur_offset += cur_w * cur_h * 4u;
                     cur_w = cur_w > 1u ? cur_w / 2u : 1u;
                     cur_h = cur_h > 1u ? cur_h / 2u : 1u;
                 }
@@ -3523,10 +3670,15 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
         device, SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT,
         SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET);
     SDL_GPUTextureFormat depth_format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT;
+#ifdef __ANDROID__
+    const bool prefer_mobile_d24 = true;
+#else
+    const bool prefer_mobile_d24 = freedreno.freedreno_icd_found || freedreno.is_snapdragon;
+#endif
     if (depth_pref == projecttenshin::vulkan::DepthPreference::PreferD24S8 && has_d24s8) {
         depth_format = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
     } else if (depth_pref == projecttenshin::vulkan::DepthPreference::Auto &&
-               (freedreno.freedreno_icd_found || freedreno.is_snapdragon || !has_d32s8) && has_d24s8) {
+               (prefer_mobile_d24 || !has_d32s8) && has_d24s8) {
         depth_format = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
     } else if (!has_d32s8 && has_d24s8) {
         depth_format = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
@@ -3534,6 +3686,17 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
 
     const bool a8_supported = SDL_GPUTextureSupportsFormat(
         device, SDL_GPU_TEXTUREFORMAT_A8_UNORM,
+        SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    const bool force_sw_dxt = std::getenv("RECOMP_VK_FORCE_SW_DXT") != nullptr &&
+                              std::strcmp(std::getenv("RECOMP_VK_FORCE_SW_DXT"), "1") == 0;
+    const bool bc1_supported = !force_sw_dxt && SDL_GPUTextureSupportsFormat(
+        device, SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM,
+        SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    const bool bc2_supported = !force_sw_dxt && SDL_GPUTextureSupportsFormat(
+        device, SDL_GPU_TEXTUREFORMAT_BC2_RGBA_UNORM,
+        SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    const bool bc3_supported = !force_sw_dxt && SDL_GPUTextureSupportsFormat(
+        device, SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM,
         SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_SAMPLER);
     const bool simple_water = projecttenshin::vulkan::simple_water_requested();
 
@@ -3691,6 +3854,9 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     p->use_spirv = (SDL_GetGPUShaderFormats(device) & SDL_GPU_SHADERFORMAT_SPIRV) != 0;
     p->depth_format = depth_format;
     p->a8_supported = a8_supported;
+    p->bc1_supported = bc1_supported;
+    p->bc2_supported = bc2_supported;
+    p->bc3_supported = bc3_supported;
     p->simple_water = simple_water;
     p->owner_thread = std::this_thread::get_id();
     const char *performance = std::getenv("RECOMP_PERF_COUNTER");
@@ -3715,10 +3881,11 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     p->draw_index_transfer = itb;
 
     std::fprintf(stderr,
-        "[presenter] initialized driver=%s scale=%.2f resolution=%ux%u window=%ux%u widescreen=%d msaa=%ux depth=%s a8=%d water=%s freedreno=%d\n",
+        "[presenter] initialized driver=%s scale=%.2f resolution=%ux%u window=%ux%u widescreen=%d msaa=%ux depth=%s a8=%d bc=%d%d%d water=%s freedreno=%d\n",
         SDL_GetGPUDeviceDriver(device), scale, main_w, main_h, win_w, win_h, widescreen ? 1 : 0, msaa_count,
         depth_format == SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT ? "d24s8" : "d32s8",
-        a8_supported ? 1 : 0, simple_water ? "simple" : "modern",
+        a8_supported ? 1 : 0, bc1_supported ? 1 : 0, bc2_supported ? 1 : 0, bc3_supported ? 1 : 0,
+        simple_water ? "simple" : "modern",
         freedreno.freedreno_icd_found ? 1 : 0);
 
     try {
