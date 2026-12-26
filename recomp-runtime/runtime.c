@@ -3,9 +3,6 @@
 #include "fiber_adapter.h"
 #include "ohci_model.h"
 #include "stop_report.h"
-#ifdef RECOMP_X86_JIT
-#include "x86_jit_engine.h"
-#endif
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -1026,15 +1023,6 @@ bool recomp_dispatch(uint32_t guest_address)
             return true;
         }
     }
-
-#ifdef RECOMP_X86_JIT
-    if ((guest_address >= 0x00010000u && guest_address < RECOMP_XBOX_RAM_SIZE) ||
-        (guest_address >= 0xfe000000u && guest_address < 0xfe001000u)) {
-        recomp_last_dispatch_address = guest_address;
-        recomp_jit_call(guest_address);
-        return true;
-    }
-#endif
 
     return false;
 }

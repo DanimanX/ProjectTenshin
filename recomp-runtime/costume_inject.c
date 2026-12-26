@@ -15,7 +15,17 @@
 #include "suit_chain.h"
 #include "runtime.h"
 
+#ifdef __SWITCH__
+#include <time.h>
+static inline uint64_t SDL_GetTicks(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+#else
 #include <SDL3/SDL.h>
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

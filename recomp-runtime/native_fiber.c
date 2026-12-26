@@ -1,9 +1,6 @@
 #include "native_fiber.h"
 #include "runtime.h"
 #include "stop_report.h"
-#ifdef RECOMP_X86_JIT
-#include "x86_jit_engine.h"
-#endif
 
 #include <stdio.h>
 
@@ -466,14 +463,8 @@ void recomp_native_fiber_switch(void *target)
     /* Each native continuation owns its diagnostic call stack, including
        switches between game fibers within a scheduled guest thread. */
     RecompDispatchContext saved;
-#ifdef RECOMP_X86_JIT
-    void *jit_ctx = recomp_jit_fiber_save();
-#endif
     recomp_dispatch_context_save(&saved);
     recomp_dispatch_context_clear();
     native_switch(target);
     recomp_dispatch_context_restore(&saved);
-#ifdef RECOMP_X86_JIT
-    recomp_jit_fiber_restore(jit_ctx);
-#endif
 }
