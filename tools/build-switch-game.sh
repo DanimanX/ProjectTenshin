@@ -36,12 +36,15 @@ fi
     "$PYTHON" -m pip install --quiet capstone==5.0.7
 
 echo "[ProjectTenshin] Lifting Dead or Alive 3 disc ($DISC_SRC) for Nintendo Switch AOT..."
-META_ENV="$("$PYTHON" - "$ROOT" "$DISC_SRC" <<'PYEOF'
+META_FILE="$ROOT/private/switch_aot_meta.env"
+rm -f "$META_FILE"
+"$PYTHON" - "$ROOT" "$DISC_SRC" "$META_FILE" <<'PYEOF'
 import gzip, sys, uuid
 from pathlib import Path
 
 root = Path(sys.argv[1]).resolve()
 src = Path(sys.argv[2]).resolve()
+meta_file = Path(sys.argv[3]).resolve()
 sys.path.insert(0, str(root / "tools"))
 import build_game
 
@@ -72,14 +75,17 @@ if (manifest, ebp) != (version["program"], version["ebp"]):
 
 # Emit relative path from repo root so Docker (-v $REPO:/w) resolves it cleanly.
 rel_gen = generated.relative_to(root).as_posix()
-print(f"RECOMP_PROGRAM_DIR={rel_gen}")
-print(f"RECOMP_PROGRAM_MANIFEST_SHA256={manifest}")
-print(f"RECOMP_PROGRAM_EBP_EXPECTED={ebp}")
-print(f"RECOMP_DOA3_JP={'ON' if version['jp'] else 'OFF'}")
-print(f"RECOMP_DOA3_EUR={'ON' if version['eur'] else 'OFF'}")
+meta_file.write_text(
+    f"RECOMP_PROGRAM_DIR='{rel_gen}'\n"
+    f"RECOMP_PROGRAM_MANIFEST_SHA256='{manifest}'\n"
+    f"RECOMP_PROGRAM_EBP_EXPECTED='{ebp}'\n"
+    f"RECOMP_DOA3_JP='{'ON' if version['jp'] else 'OFF'}'\n"
+    f"RECOMP_DOA3_EUR='{'ON' if version['eur'] else 'OFF'}'\n",
+    encoding="utf-8",
+)
 PYEOF
-)"
-eval "$META_ENV"
+# shellcheck disable=SC1090
+source "$META_FILE"
 export RECOMP_PROGRAM_DIR RECOMP_PROGRAM_MANIFEST_SHA256 RECOMP_PROGRAM_EBP_EXPECTED RECOMP_DOA3_JP RECOMP_DOA3_EUR
 
 if [ -f "${DEVKITPRO:-/opt/devkitpro}/cmake/Switch.cmake" ]; then
