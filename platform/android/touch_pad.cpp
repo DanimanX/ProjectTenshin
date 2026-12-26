@@ -324,6 +324,7 @@ void TouchPad::render(SDL_Renderer *ren, int ow, int oh, uint32_t active_bits, b
 #ifdef RECOMP_ANDROID_TOUCH_OVERLAY
 #include "imgui.h"
 #include "input_host_win32.h"
+#include "input_pulse_source.h"
 
 namespace {
 

@@ -8,6 +8,7 @@
 #include "audio_output.h"
 #include "d3d_presenter.h"
 #include "input_host_win32.h"
+#include "input_pulse_source.h"
 #include "perf_overlay.h"
 #include "switch_vk.h"
 
