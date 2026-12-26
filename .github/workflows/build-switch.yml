@@ -38,14 +38,13 @@ jobs:
             VER="1.2.0"
           fi
           chmod +x platform/switch/make_nro.sh platform/switch/build_switch_docker.sh
+          mkdir -p dist
           docker run --rm -e "TENSHIN_VERSION=$VER" -v "$PWD:/w" -w /w devkitpro/devkita64:latest bash -lc '
             set -e
             platform/switch/make_nro.sh dist
-            ls -lh dist/*-switch.zip
+            (cd dist && sha256sum "ProjectTenshin-${TENSHIN_VERSION}-switch.zip" > "ProjectTenshin-${TENSHIN_VERSION}-switch.zip.sha256")
+            ls -lh dist/*-switch.zip*
           '
-          ZIP="dist/ProjectTenshin-${VER}-switch.zip"
-          (cd dist && sha256sum "$(basename "$ZIP")" > "$(basename "$ZIP").sha256")
-          ls -lh dist/
 
       - name: Upload Nintendo Switch NRO artifact
         uses: actions/upload-artifact@v4
