@@ -101,6 +101,12 @@ static bool passes_deferred(const RecompD3dPresenterCommand *command)
 
 static bool defer_draw(const RecompD3dPresenterCommand *command)
 {
+    static int simple_water_env = -1;
+    if (simple_water_env < 0) {
+        const char *env = getenv("RECOMP_VK_SIMPLE_WATER");
+        simple_water_env = (env != NULL && strcmp(env, "1") == 0) ? 1 : 0;
+    }
+    if (simple_water_env) return false;
     const RecompD3dPresenterDrawCommand *draw = &command->data.draw;
     /* A draw without its bytes goes on to the presenter, which refuses it. */
     if (draw->vertex_bytes == NULL || draw->index_bytes == NULL) return false;

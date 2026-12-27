@@ -45,8 +45,8 @@ constexpr uint32_t kTextureSlots = 4096u;
 constexpr uint32_t kPaletteBytes = 256u * 4u;
 constexpr uint64_t kTargetByteLimit = 64u * 1024u * 1024u;
 #ifdef __ANDROID__
-constexpr uint32_t kInitialVertexCapacity = 4u * 1024u * 1024u;  // 4 MB (Adreno staging)
-constexpr uint32_t kInitialIndexCapacity = 2u * 1024u * 1024u;   // 2 MB
+constexpr uint32_t kInitialVertexCapacity = 8u * 1024u * 1024u;  // 8 MB (Adreno 3-frame staging)
+constexpr uint32_t kInitialIndexCapacity = 4u * 1024u * 1024u;   // 4 MB
 #else
 constexpr uint32_t kInitialVertexCapacity = 32u * 1024u * 1024u; // 32 MB
 constexpr uint32_t kInitialIndexCapacity = 16u * 1024u * 1024u;  // 16 MB
@@ -619,9 +619,10 @@ struct AndroidAdpfHint {
 };
 
 struct AsyncRenderJob {
-    enum class Kind { Clear, Flush, Present } kind = Kind::Flush;
+    enum class Kind { Clear, CopyBackbuffer, Flush, Present } kind = Kind::Flush;
     SDL_GPUTexture *clear_color_tex = nullptr;
     SDL_GPUTexture *clear_depth_tex = nullptr;
+    SDL_GPUTexture *copy_dst = nullptr;
     bool clear_color = false;
     bool clear_depth = false;
     bool clear_stencil = false;
@@ -722,6 +723,8 @@ struct RecompD3dPresenter {
     double second_draw_ms = 0.0;
     double second_swap_ms = 0.0;
     double second_submit_ms = 0.0;
+    double second_drain_ms = 0.0;
+    double second_wait_ms = 0.0;
 #ifdef __ANDROID__
     AndroidAdpfHint adpf;
     // Dedicated Vulkan render thread offloading flushSegment + Present off the guest core.
@@ -907,13 +910,14 @@ void reportPerformance(RecompD3dPresenter *presenter)
     const uint32_t frames = presenter->second_presents - 1u;
 #ifdef __ANDROID__
     __android_log_print(ANDROID_LOG_INFO, "ProjectTenshinPerf",
-        "present=%u fps=%.2f frame_ms=%.2f max_ms=%.1f draws=%u flushes=%u tex_up=%u pipes=%u draw_ms=%.2f flush_ms=%.2f swap_ms=%.2f submit_ms=%.2f",
+        "present=%u fps=%.2f frame_ms=%.2f max_ms=%.1f draws=%u flushes=%u tex_up=%u pipes=%u draw_ms=%.2f flush_ms=%.2f swap_ms=%.2f submit_ms=%.2f drain_ms=%.2f wait_ms=%.2f",
         presenter->present_count, frames * 1000.0 / elapsed_ms, elapsed_ms / frames,
         presenter->second_max_ms, presenter->draw_count / frames,
         presenter->second_flushes / frames, presenter->second_tex_uploads / frames,
         presenter->second_pipes, presenter->second_draw_ms / frames,
         presenter->second_flush_ms / frames,
-        presenter->second_swap_ms / frames, presenter->second_submit_ms / frames);
+        presenter->second_swap_ms / frames, presenter->second_submit_ms / frames,
+        presenter->second_drain_ms / frames, presenter->second_wait_ms / frames);
 #else
     std::fprintf(stderr, "recomp performance: present=%u fps=%.2f frame_ms=%.3f max_ms=%.1f draws=%u\n",
         presenter->present_count, frames * 1000.0 / elapsed_ms, elapsed_ms / frames,
@@ -929,6 +933,8 @@ void reportPerformance(RecompD3dPresenter *presenter)
     presenter->second_flush_ms = 0.0;
     presenter->second_swap_ms = 0.0;
     presenter->second_submit_ms = 0.0;
+    presenter->second_drain_ms = 0.0;
+    presenter->second_wait_ms = 0.0;
     presenter->draw_count = 0u;
 }
 
@@ -1298,6 +1304,20 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
         const bool front = draw.texture_is_front_buffer;
         SDL_GPUTexture *copy = front ? presenter->frontbuffer_copy : presenter->backbuffer_copy;
         if (front && presenter->frontbuffer_used) return copy;
+#ifdef __ANDROID__
+        if (presenter->render_thread.joinable()) {
+            if (front) presenter->frontbuffer_used = true;
+            AsyncRenderJob job{};
+            job.kind = AsyncRenderJob::Kind::CopyBackbuffer;
+            job.copy_dst = copy;
+            {
+                std::lock_guard<std::mutex> lock(presenter->render_mutex);
+                presenter->render_queue.push_back(std::move(job));
+            }
+            presenter->render_cv.notify_one();
+            return copy;
+        }
+#endif
         drainRenderThread(presenter);
         if (front) presenter->frontbuffer_used = true;
         ensureBackbufferResolved(presenter);
@@ -3219,7 +3239,11 @@ SDL_GPUGraphicsPipeline *getOrCreatePipeline(RecompD3dPresenter *presenter,
 }
 
 void flushSegmentNow(RecompD3dPresenter *presenter, DrawSegment &seg,
-                     std::vector<SDL_GPUTexture *> &retired)
+                     std::vector<SDL_GPUTexture *> &retired
+#ifdef __ANDROID__
+                     , const AsyncRenderJob *merged_clear = nullptr
+#endif
+                     )
 {
     if (seg.draws.empty()) {
         for (SDL_GPUTexture *tex : retired) {
@@ -3289,6 +3313,16 @@ void flushSegmentNow(RecompD3dPresenter *presenter, DrawSegment &seg,
     color_info.texture = seg.target_color;
     color_info.load_op = SDL_GPU_LOADOP_LOAD;
     color_info.store_op = SDL_GPU_STOREOP_STORE;
+#ifdef __ANDROID__
+    if (merged_clear && merged_clear->clear_color) {
+        color_info.load_op = SDL_GPU_LOADOP_CLEAR;
+        constexpr float b2f = 1.0f / 255.0f;
+        color_info.clear_color.r = static_cast<float>((merged_clear->color >> 16u) & 0xffu) * b2f;
+        color_info.clear_color.g = static_cast<float>((merged_clear->color >> 8u) & 0xffu) * b2f;
+        color_info.clear_color.b = static_cast<float>(merged_clear->color & 0xffu) * b2f;
+        color_info.clear_color.a = static_cast<float>((merged_clear->color >> 24u) & 0xffu) * b2f;
+    }
+#endif
     if (is_main) {
         presenter->backbuffer_resolved = false;
     }
@@ -3300,6 +3334,16 @@ void flushSegmentNow(RecompD3dPresenter *presenter, DrawSegment &seg,
         depth_info.store_op = SDL_GPU_STOREOP_STORE;
         depth_info.stencil_load_op = SDL_GPU_LOADOP_LOAD;
         depth_info.stencil_store_op = SDL_GPU_STOREOP_STORE;
+#ifdef __ANDROID__
+        if (merged_clear && merged_clear->clear_depth) {
+            depth_info.load_op = SDL_GPU_LOADOP_CLEAR;
+            depth_info.clear_depth = merged_clear->z;
+        }
+        if (merged_clear && merged_clear->clear_stencil) {
+            depth_info.stencil_load_op = SDL_GPU_LOADOP_CLEAR;
+            depth_info.clear_stencil = static_cast<Uint8>(merged_clear->stencil);
+        }
+#endif
     }
 
     SDL_GPURenderPass *rpass = SDL_BeginGPURenderPass(cmdbuf, &color_info, 1, use_depth ? &depth_info : nullptr);
@@ -3487,10 +3531,13 @@ void drainRenderThread(RecompD3dPresenter *presenter)
 {
 #ifdef __ANDROID__
     if (!presenter->render_thread.joinable()) return;
+    const auto t0 = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> lock(presenter->render_mutex);
     presenter->render_cv.wait(lock, [&]() {
         return presenter->render_queue.empty() && !presenter->render_busy;
     });
+    presenter->second_drain_ms += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
 #else
     (void)presenter;
 #endif
@@ -3643,6 +3690,14 @@ void renderThreadMain(RecompD3dPresenter *p)
     p->render_tid.store(tid, std::memory_order_release);
     __android_log_print(ANDROID_LOG_INFO, "ProjectTenshinPerf",
                         "Async Vulkan render thread started (tid=%d)", tid);
+    bool has_pending_clear = false;
+    AsyncRenderJob pending_clear{};
+    const auto flush_pending_clear = [&]() {
+        if (has_pending_clear) {
+            executeClearNow(p, pending_clear);
+            has_pending_clear = false;
+        }
+    };
     for (;;) {
         AsyncRenderJob job{};
         {
@@ -3651,6 +3706,7 @@ void renderThreadMain(RecompD3dPresenter *p)
                 return p->render_stop || !p->render_queue.empty();
             });
             if (p->render_stop && p->render_queue.empty()) {
+                flush_pending_clear();
                 p->render_busy = false;
                 p->render_cv.notify_all();
                 return;
@@ -3661,10 +3717,52 @@ void renderThreadMain(RecompD3dPresenter *p)
         }
 
         if (job.kind == AsyncRenderJob::Kind::Clear) {
-            executeClearNow(p, job);
+            if (has_pending_clear &&
+                pending_clear.clear_color_tex == job.clear_color_tex &&
+                pending_clear.clear_depth_tex == job.clear_depth_tex) {
+                if (job.clear_color) {
+                    pending_clear.clear_color = true;
+                    pending_clear.color = job.color;
+                }
+                if (job.clear_depth) {
+                    pending_clear.clear_depth = true;
+                    pending_clear.z = job.z;
+                }
+                if (job.clear_stencil) {
+                    pending_clear.clear_stencil = true;
+                    pending_clear.stencil = job.stencil;
+                }
+            } else {
+                flush_pending_clear();
+                pending_clear = std::move(job);
+                has_pending_clear = true;
+            }
+        } else if (job.kind == AsyncRenderJob::Kind::CopyBackbuffer) {
+            flush_pending_clear();
+            ensureBackbufferResolved(p);
+            SDL_GPUCommandBuffer *cmdbuf = getCommandBuffer(p);
+            SDL_GPUCopyPass *copypass = SDL_BeginGPUCopyPass(cmdbuf);
+            if (copypass) {
+                SDL_GPUTextureLocation src_loc{p->backbuffer_resolve, 0, 0, 0, 0};
+                SDL_GPUTextureLocation dst_loc{job.copy_dst, 0, 0, 0, 0};
+                SDL_CopyGPUTextureToTexture(copypass, &src_loc, &dst_loc, mainWidth(p), mainHeight(p), 1, false);
+                SDL_EndGPUCopyPass(copypass);
+                if (p->copy_mips) SDL_GenerateMipmapsForGPUTexture(cmdbuf, job.copy_dst);
+            }
         } else if (job.kind == AsyncRenderJob::Kind::Flush) {
-            flushSegmentNow(p, job.segment, job.retired);
+            const bool can_merge_clear = has_pending_clear && !job.segment.draws.empty() &&
+                job.segment.target_color == pending_clear.clear_color_tex &&
+                ((!pending_clear.clear_depth && !pending_clear.clear_stencil) ||
+                 job.segment.target_depth == pending_clear.clear_depth_tex);
+            if (can_merge_clear) {
+                flushSegmentNow(p, job.segment, job.retired, &pending_clear);
+                has_pending_clear = false;
+            } else {
+                flush_pending_clear();
+                flushSegmentNow(p, job.segment, job.retired, nullptr);
+            }
         } else if (job.kind == AsyncRenderJob::Kind::Present) {
+            flush_pending_clear();
             executePresentNow(p, job.overlay);
         }
 
@@ -4419,11 +4517,15 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             }
             flushSegment(presenter);
             {
-                // Bound in-flight frames to max 2 (1 rendering, 1 queued) so input latency stays minimal.
+                // Allow up to 3 frames in flight (matching SDL_SetGPUAllowedFramesInFlight(3))
+                // so multi-segment frames (Snow / DoF) do not stall the guest thread at Present.
+                const auto wait_t0 = std::chrono::steady_clock::now();
                 std::unique_lock<std::mutex> lock(presenter->render_mutex);
                 presenter->render_cv.wait(lock, [&]() {
-                    return presenter->render_pending_presents < 2u;
+                    return presenter->render_pending_presents < 3u;
                 });
+                presenter->second_wait_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - wait_t0).count();
                 AsyncRenderJob job{};
                 job.kind = AsyncRenderJob::Kind::Present;
                 recomp_overlay_take(&job.overlay);

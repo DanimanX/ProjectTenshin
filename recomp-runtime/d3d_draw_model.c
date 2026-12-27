@@ -176,6 +176,8 @@ uint32_t recomp_d3d_point_quads(
     /* shortcut: D3D8's size formula and a 64-pixel cap stand in for NV2A's
        fixed-point point parameters; port 0x001B6120's encoding if sizes differ. */
     const float largest = fminf(state->size_max, 64.0f);
+    const float inv_vp_proj_x = 1.0f / (viewport_width * fabsf(projection[0]));
+    const float inv_vp_proj_y = 1.0f / (viewport_height * fabsf(projection[5]));
     for (uint32_t i = 0u; i < count; ++i) {
         const uint8_t *in = vertices + (size_t)(indices[i] - first_vertex) * stride;
         float p[3], e[3];
@@ -185,14 +187,16 @@ uint32_t recomp_d3d_point_quads(
         const float w = e[0] * projection[3] + e[1] * projection[7] + e[2] * projection[11] + projection[15];
         float size = state->size;
         if (state->scale_enable) {
-            const float d = sqrtf(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
-            const float q = state->scale[0] + state->scale[1] * d + state->scale[2] * d * d;
+            const float d_sq = e[0] * e[0] + e[1] * e[1] + e[2] * e[2];
+            const float q = state->scale[1] != 0.0f
+                ? (state->scale[0] + state->scale[1] * sqrtf(d_sq) + state->scale[2] * d_sq)
+                : (state->scale[0] + state->scale[2] * d_sq);
             size = q > 0.0f ? viewport_height * size / sqrtf(q) : largest;
         }
         size = fminf(fmaxf(size, state->size_min), largest);
         /* Half the quad in view units: size pixels at this clip w. */
-        float hx = size * w / (viewport_width * fabsf(projection[0]));
-        float hy = size * w / (viewport_height * fabsf(projection[5]));
+        float hx = size * w * inv_vp_proj_x;
+        float hy = size * w * inv_vp_proj_y;
         if (!(w > 0.0f) || !isfinite(hx) || !isfinite(hy)) hx = hy = 0.0f;
         for (uint32_t k = 0u; k < 4u; ++k) {
             uint8_t *out = out_vertices + (size_t)(4u * i + k) * out_stride;
