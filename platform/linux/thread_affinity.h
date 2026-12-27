@@ -27,6 +27,7 @@
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -227,6 +228,11 @@ inline bool pin_guest_thread_performance_cluster() {
     const auto &target = !topo.gold_cores.empty() ? topo.gold_cores : topo.prime_cores;
     if (target.empty()) return false;
     const bool ok = set_current_thread_cpus(target);
+#if defined(__ANDROID__)
+    // Raise scheduling priority on Android (equivalent to THREAD_PRIORITY_URGENT_DISPLAY)
+    // so HyperOS / ColorOS governors keep the guest/render thread on high-clock cores.
+    ::setpriority(PRIO_PROCESS, 0, -8);
+#endif
     if (ok) {
         std::fprintf(stderr,
             "[ProjectTenshin] heterogeneous CPU detected (%zu online cores: %zu prime, %zu perf, %zu silver) -> guest pinned to perf cluster\n",

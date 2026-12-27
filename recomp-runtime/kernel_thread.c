@@ -8,6 +8,9 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef __ANDROID__
+#include <sys/prctl.h>
+#endif
 #include <time.h>
 
 #if defined(__MINGW32__) && !defined(_UCRT)
@@ -421,11 +424,36 @@ static void schedule(void)
                timer gives; cap each wait at a second like the timer. */
             uint64_t remaining = earliest - now;
             if (remaining > 10000000u) remaining = 10000000u;
+#ifdef __ANDROID__
+            /* Android kernels apply up to 2-5ms timer slack by default, causing
+               vblank nanosleep() calls to oversleep and drop below 60 FPS.
+               Request 1ns timer slack once and spin-yield the final sub-ms. */
+            static bool slack_configured = false;
+            if (!slack_configured) {
+                slack_configured = true;
+                prctl(PR_SET_TIMERSLACK, 1ul, 0ul, 0ul, 0ul);
+            }
+            if (remaining > 12000u) {
+                uint64_t sleep_100ns = remaining - 10000u;
+                struct timespec wait = {
+                    .tv_sec = (time_t)(sleep_100ns / 10000000u),
+                    .tv_nsec = (long)(sleep_100ns % 10000000u) * 100L,
+                };
+                nanosleep(&wait, NULL);
+            } else {
+                while (interrupt_time() < earliest) {
+#if defined(__aarch64__)
+                    __asm__ __volatile__("yield");
+#endif
+                }
+            }
+#else
             struct timespec wait = {
                 .tv_sec = (time_t)(remaining / 10000000u),
                 .tv_nsec = (long)(remaining % 10000000u) * 100L,
             };
             nanosleep(&wait, NULL);
+#endif
             continue;
 #endif
         }

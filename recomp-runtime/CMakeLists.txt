@@ -930,6 +930,15 @@ if(RECOMP_PROGRAM_DIR OR RECOMP_X86_JIT)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
         target_link_libraries(recomp_program_objects PUBLIC recomp_imgui libminiupnpc-static)
     endif()
+    if(ANDROID)
+        # Remove NDK stack-protector TLS canary checks and _FORTIFY_SOURCE=2
+        # memcpy wrappers from the 6,857 lifted guest C functions for maximum
+        # ARM64 single-thread execution throughput.
+        target_compile_options(recomp_program_objects PRIVATE
+            -fno-stack-protector
+            -U_FORTIFY_SOURCE
+            -D_FORTIFY_SOURCE=0)
+    endif()
     if(RECOMP_X86_JIT AND NOT RECOMP_PROGRAM_DIR)
         target_link_libraries(recomp_program_objects PUBLIC unicorn)
     endif()

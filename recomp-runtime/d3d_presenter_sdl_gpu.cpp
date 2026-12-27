@@ -12,6 +12,8 @@
 #include <SDL3/SDL.h>
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -549,6 +551,62 @@ struct PipelineKeyHash {
     }
 };
 
+#ifdef __ANDROID__
+// Android Dynamic Performance Framework (ADPF) via dlsym so minSdk 26 stays
+// compatible while Android 12+ (Snapdragon 8s Gen 4 / HyperOS / ColorOS / Dimensity)
+// boosts CPU & GPU clocks dynamically to maintain locked 60 FPS (16.67 ms target).
+struct AndroidAdpfHint {
+    void *manager = nullptr;
+    void *session = nullptr;
+    void (*report_work)(void *, int64_t) = nullptr;
+    void (*close_session)(void *) = nullptr;
+    std::chrono::steady_clock::time_point frame_start{};
+    bool frame_started = false;
+
+    void init() {
+        void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return;
+        using GetMgrFn = void *(*)();
+        using CreateFn = void *(*)(void *, const int32_t *, size_t, int64_t);
+        using ReportFn = void (*)(void *, int64_t);
+        using CloseFn = void (*)(void *);
+        auto get_mgr = reinterpret_cast<GetMgrFn>(dlsym(lib, "APerformanceHint_getManager"));
+        auto create = reinterpret_cast<CreateFn>(dlsym(lib, "APerformanceHint_createSession"));
+        report_work = reinterpret_cast<ReportFn>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
+        close_session = reinterpret_cast<CloseFn>(dlsym(lib, "APerformanceHint_closeSession"));
+        if (!get_mgr || !create || !report_work) return;
+        manager = get_mgr();
+        if (!manager) return;
+        const int32_t tid = static_cast<int32_t>(gettid());
+        // 16.667 ms target work duration for locked 60 FPS.
+        session = create(manager, &tid, 1u, 16666667LL);
+        if (session) {
+            __android_log_print(ANDROID_LOG_INFO, "ProjectTenshinPerf",
+                                "ADPF PerformanceHint session active (tid=%d, target=16.67ms)", tid);
+        }
+    }
+
+    void onPresent() {
+        const auto now = std::chrono::steady_clock::now();
+        if (session && report_work && frame_started) {
+            const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - frame_start).count();
+            if (ns > 0 && ns < 500000000LL) {
+                report_work(session, ns);
+            }
+        }
+        frame_start = now;
+        frame_started = true;
+    }
+
+    void shutdown() {
+        if (session && close_session) {
+            close_session(session);
+        }
+        session = nullptr;
+    }
+};
+#endif
+
 } // namespace
 
 struct RecompD3dPresenter {
@@ -630,6 +688,9 @@ struct RecompD3dPresenter {
     double second_flush_ms = 0.0;
     double second_swap_ms = 0.0;
     double second_submit_ms = 0.0;
+#ifdef __ANDROID__
+    AndroidAdpfHint adpf;
+#endif
 
     float scale = 1.0f;
     bool widescreen = false;
@@ -3879,6 +3940,9 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     p->draw_index_buffer = ib;
     p->draw_vertex_transfer = vtb;
     p->draw_index_transfer = itb;
+#ifdef __ANDROID__
+    p->adpf.init();
+#endif
 
     std::fprintf(stderr,
         "[presenter] initialized driver=%s scale=%.2f resolution=%ux%u window=%ux%u widescreen=%d msaa=%ux depth=%s a8=%d bc=%d%d%d water=%s freedreno=%d\n",
@@ -4147,6 +4211,7 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         presenter->water_depth_live = false;
 
 #ifdef __ANDROID__
+        presenter->adpf.onPresent();
         reportPerformance(presenter);
 #else
         if (presenter->performance_counter) reportPerformance(presenter);
@@ -4267,34 +4332,35 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         auto &vdata = presenter->segment.vertex_data;
         uint32_t v_offset = static_cast<uint32_t>(vdata.size());
         if (v_offset % 16u != 0u) {
-            vdata.resize((v_offset + 15u) & ~15u, 0);
-            v_offset = static_cast<uint32_t>(vdata.size());
+            v_offset = (v_offset + 15u) & ~15u;
         }
         const uint32_t v_size = draw.vertex_stride * draw.vertex_count;
-        const auto *v_src = static_cast<const uint8_t *>(draw.vertex_bytes);
-        vdata.insert(vdata.end(), v_src, v_src + v_size);
+        vdata.resize(v_offset + v_size);
+        std::memcpy(vdata.data() + v_offset, draw.vertex_bytes, v_size);
 
         // Append index data
         auto &idata = presenter->segment.index_data;
         uint32_t i_offset = static_cast<uint32_t>(idata.size());
         if (i_offset % 16u != 0u) {
-            idata.resize((i_offset + 15u) & ~15u, 0);
-            i_offset = static_cast<uint32_t>(idata.size());
+            i_offset = (i_offset + 15u) & ~15u;
         }
 
         uint32_t queued_index_count = draw.index_count;
         if (draw.primitive_type == RECOMP_D3D_PT_TRIANGLEFAN) {
             const auto *src_idx = static_cast<const uint16_t *>(draw.index_bytes);
             queued_index_count = draw.triangle_count * 3u;
+            const uint32_t fan_bytes = queued_index_count * sizeof(uint16_t);
+            idata.resize(i_offset + fan_bytes);
+            auto *dst_idx = reinterpret_cast<uint16_t *>(idata.data() + i_offset);
             for (uint32_t t = 0u; t < draw.triangle_count; ++t) {
-                uint16_t fan[3] = {src_idx[0], src_idx[t + 1u], src_idx[t + 2u]};
-                const auto *b = reinterpret_cast<const uint8_t *>(fan);
-                idata.insert(idata.end(), b, b + sizeof(fan));
+                dst_idx[t * 3u + 0u] = src_idx[0];
+                dst_idx[t * 3u + 1u] = src_idx[t + 1u];
+                dst_idx[t * 3u + 2u] = src_idx[t + 2u];
             }
         } else {
             const uint32_t i_size = draw.index_count * sizeof(uint16_t);
-            const auto *i_src = static_cast<const uint8_t *>(draw.index_bytes);
-            idata.insert(idata.end(), i_src, i_src + i_size);
+            idata.resize(i_offset + i_size);
+            std::memcpy(idata.data() + i_offset, draw.index_bytes, i_size);
         }
         const uint32_t i_size = queued_index_count * sizeof(uint16_t);
 
@@ -4716,6 +4782,9 @@ RecompD3dPresenterError recomp_d3d_presenter_destroy(
             }
         }
     }
+#ifdef __ANDROID__
+    p->adpf.shutdown();
+#endif
     recomp_overlay_sdl_gpu_shutdown();
     if (p->filter_sampler) SDL_ReleaseGPUSampler(p->device, p->filter_sampler);
     if (p->point_sampler) SDL_ReleaseGPUSampler(p->device, p->point_sampler);
