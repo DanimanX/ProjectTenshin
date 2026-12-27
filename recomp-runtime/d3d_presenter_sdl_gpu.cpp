@@ -4,6 +4,7 @@
 #include "overlay_sdl_gpu.h"
 #include "screenshot.h"
 #include "d3d_draw_model.h"
+#include "d3d_dxt_decode.h"
 #include "d3d_texture_model.h"
 #include "d3d_vertex_program.h"
 #include "widescreen.h"
@@ -301,7 +302,11 @@ uint64_t textureFingerprint(const void *bytes, uint32_t count)
         for (uint32_t i = 0u; i < count; ++i) hash = (hash ^ data[i]) * 0x100000001b3ull;
         return hash;
     }
+#ifdef __ANDROID__
+    constexpr uint32_t kSamples = 32u;
+#else
     constexpr uint32_t kSamples = 128u;
+#endif
     for (uint32_t i = 0u; i < kSamples; ++i) {
         uint64_t word;
         std::memcpy(&word, data + static_cast<uint64_t>(count - 8u) * i / (kSamples - 1u), 8u);
@@ -340,108 +345,6 @@ bool isSwizzledTextureFormat(uint32_t format_byte)
 {
     return format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8 ||
            format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8;
-}
-
-// Software DXT1 (BC1) / DXT3 (BC2) / DXT5 (BC3) -> B8G8R8A8_UNORM fallback for
-// ARM Mali (MediaTek Dimensity/Helio, Exynos, Tensor) and PowerVR Vulkan GPUs
-// that do not advertise textureCompressionBC. Zero overhead on Adreno/desktop.
-void decodeDxtMipToBgra8(uint32_t format_byte, const uint8_t *src,
-                         uint8_t *dst, uint32_t width, uint32_t height)
-{
-    const uint32_t blocks_x = (width + 3u) / 4u;
-    const uint32_t blocks_y = (height + 3u) / 4u;
-    const uint32_t block_bytes = (format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1) ? 8u : 16u;
-
-    for (uint32_t by = 0u; by < blocks_y; ++by) {
-        for (uint32_t bx = 0u; bx < blocks_x; ++bx) {
-            const uint8_t *blk = src + (static_cast<size_t>(by) * blocks_x + bx) * block_bytes;
-            const uint8_t *cblk = (format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1) ? blk : (blk + 8u);
-
-            const uint16_t c0 = static_cast<uint16_t>(cblk[0] | (cblk[1] << 8));
-            const uint16_t c1 = static_cast<uint16_t>(cblk[2] | (cblk[3] << 8));
-
-            uint8_t palette[4][4];
-            const auto unpack565 = [](uint16_t c, uint8_t out[4]) {
-                const uint8_t r5 = static_cast<uint8_t>((c >> 11) & 31u);
-                const uint8_t g6 = static_cast<uint8_t>((c >> 5) & 63u);
-                const uint8_t b5 = static_cast<uint8_t>(c & 31u);
-                out[0] = static_cast<uint8_t>((b5 << 3) | (b5 >> 2)); // B
-                out[1] = static_cast<uint8_t>((g6 << 2) | (g6 >> 4)); // G
-                out[2] = static_cast<uint8_t>((r5 << 3) | (r5 >> 2)); // R
-                out[3] = 255u;                                        // A
-            };
-            unpack565(c0, palette[0]);
-            unpack565(c1, palette[1]);
-
-            if (format_byte != RECOMP_D3D_TEXTURE_FORMAT_DXT1 || c0 > c1) {
-                for (int ch = 0; ch < 3; ++ch) {
-                    palette[2][ch] = static_cast<uint8_t>((2u * palette[0][ch] + palette[1][ch] + 1u) / 3u);
-                    palette[3][ch] = static_cast<uint8_t>((palette[0][ch] + 2u * palette[1][ch] + 1u) / 3u);
-                }
-                palette[2][3] = 255u;
-                palette[3][3] = 255u;
-            } else {
-                for (int ch = 0; ch < 3; ++ch) {
-                    palette[2][ch] = static_cast<uint8_t>((palette[0][ch] + palette[1][ch]) >> 1);
-                    palette[3][ch] = 0u;
-                }
-                palette[2][3] = 255u;
-                palette[3][3] = 0u;
-            }
-
-            uint8_t alpha_lut[8]{};
-            uint64_t alpha_bits = 0u;
-            if (format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT5) {
-                const uint8_t a0 = blk[0];
-                const uint8_t a1 = blk[1];
-                alpha_lut[0] = a0;
-                alpha_lut[1] = a1;
-                if (a0 > a1) {
-                    for (int k = 1; k <= 6; ++k) {
-                        alpha_lut[k + 1] = static_cast<uint8_t>(((7 - k) * a0 + k * a1 + 3) / 7);
-                    }
-                } else {
-                    for (int k = 1; k <= 4; ++k) {
-                        alpha_lut[k + 1] = static_cast<uint8_t>(((5 - k) * a0 + k * a1 + 2) / 5);
-                    }
-                    alpha_lut[6] = 0u;
-                    alpha_lut[7] = 255u;
-                }
-                for (int b = 0; b < 6; ++b) {
-                    alpha_bits |= static_cast<uint64_t>(blk[2 + b]) << (8 * b);
-                }
-            }
-
-            const uint32_t cidx = static_cast<uint32_t>(cblk[4]) |
-                                  (static_cast<uint32_t>(cblk[5]) << 8) |
-                                  (static_cast<uint32_t>(cblk[6]) << 16) |
-                                  (static_cast<uint32_t>(cblk[7]) << 24);
-
-            for (uint32_t py = 0u; py < 4u; ++py) {
-                const uint32_t y = by * 4u + py;
-                if (y >= height) break;
-                uint8_t *row = dst + static_cast<size_t>(y) * width * 4u;
-                for (uint32_t px = 0u; px < 4u; ++px) {
-                    const uint32_t x = bx * 4u + px;
-                    if (x >= width) break;
-                    const uint32_t p = py * 4u + px;
-                    const uint32_t ci = (cidx >> (p * 2u)) & 3u;
-                    uint8_t a = palette[ci][3];
-                    if (format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT3) {
-                        const uint8_t nib = (blk[p >> 1u] >> ((p & 1u) * 4u)) & 0x0fu;
-                        a = static_cast<uint8_t>(nib | (nib << 4));
-                    } else if (format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT5) {
-                        a = alpha_lut[(alpha_bits >> (p * 3u)) & 7u];
-                    }
-                    uint8_t *out = row + static_cast<size_t>(x) * 4u;
-                    out[0] = palette[ci][0];
-                    out[1] = palette[ci][1];
-                    out[2] = palette[ci][2];
-                    out[3] = a;
-                }
-            }
-        }
-    }
 }
 
 struct QueuedDraw {
@@ -619,10 +522,19 @@ struct AndroidAdpfHint {
 };
 
 struct AsyncRenderJob {
-    enum class Kind { Clear, CopyBackbuffer, Flush, Present } kind = Kind::Flush;
+    enum class Kind { Clear, CopyBackbuffer, UploadTexture, Gamma, Flush, Present } kind = Kind::Flush;
     SDL_GPUTexture *clear_color_tex = nullptr;
     SDL_GPUTexture *clear_depth_tex = nullptr;
     SDL_GPUTexture *copy_dst = nullptr;
+    SDL_GPUTexture *upload_dst = nullptr;
+    std::vector<uint8_t> upload_data;
+    uint32_t upload_w = 0u;
+    uint32_t upload_h = 0u;
+    uint32_t upload_levels = 1u;
+    uint32_t upload_block_bytes = 0u;
+    bool upload_decompress_dxt = false;
+    bool gamma_enabled = false;
+    std::vector<float> gamma_ramp;
     bool clear_color = false;
     bool clear_depth = false;
     bool clear_stencil = false;
@@ -913,7 +825,7 @@ void reportPerformance(RecompD3dPresenter *presenter)
         "present=%u fps=%.2f frame_ms=%.2f max_ms=%.1f draws=%u flushes=%u tex_up=%u pipes=%u draw_ms=%.2f flush_ms=%.2f swap_ms=%.2f submit_ms=%.2f drain_ms=%.2f wait_ms=%.2f",
         presenter->present_count, frames * 1000.0 / elapsed_ms, elapsed_ms / frames,
         presenter->second_max_ms, presenter->draw_count / frames,
-        presenter->second_flushes / frames, presenter->second_tex_uploads / frames,
+        presenter->second_flushes / frames, presenter->second_tex_uploads,
         presenter->second_pipes, presenter->second_draw_ms / frames,
         presenter->second_flush_ms / frames,
         presenter->second_swap_ms / frames, presenter->second_submit_ms / frames,
@@ -1291,6 +1203,23 @@ bool ensureDynamicBuffers(RecompD3dPresenter *presenter, uint32_t req_vbytes, ui
 void flushSegment(RecompD3dPresenter *presenter);
 void drainRenderThread(RecompD3dPresenter *presenter);
 
+SDL_GPUTransferBuffer *acquireTexTransfer(RecompD3dPresenter *presenter, uint32_t bytes)
+{
+    if (bytes == 0u) return nullptr;
+    if (!presenter->tex_upload_transfer || presenter->tex_upload_capacity < bytes) {
+        if (presenter->tex_upload_transfer) {
+            SDL_ReleaseGPUTransferBuffer(presenter->device, presenter->tex_upload_transfer);
+            presenter->tex_upload_transfer = nullptr;
+            presenter->tex_upload_capacity = 0u;
+        }
+        const uint32_t cap = std::max(bytes, 4u * 1024u * 1024u);
+        SDL_GPUTransferBufferCreateInfo tbuf_info{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, cap, 0};
+        presenter->tex_upload_transfer = SDL_CreateGPUTransferBuffer(presenter->device, &tbuf_info);
+        if (presenter->tex_upload_transfer) presenter->tex_upload_capacity = cap;
+    }
+    return presenter->tex_upload_transfer;
+}
+
 SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPresenterDrawCommand &draw)
 {
     const RecompD3dTextureDesc &desc = draw.texture;
@@ -1389,22 +1318,6 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
         return fingerprint;
     };
 
-    const auto acquire_tex_transfer = [&](uint32_t bytes) -> SDL_GPUTransferBuffer * {
-        if (bytes == 0u) return nullptr;
-        if (!presenter->tex_upload_transfer || presenter->tex_upload_capacity < bytes) {
-            if (presenter->tex_upload_transfer) {
-                SDL_ReleaseGPUTransferBuffer(presenter->device, presenter->tex_upload_transfer);
-                presenter->tex_upload_transfer = nullptr;
-                presenter->tex_upload_capacity = 0u;
-            }
-            const uint32_t cap = std::max(bytes, 4u * 1024u * 1024u);
-            SDL_GPUTransferBufferCreateInfo tbuf_info{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, cap, 0};
-            presenter->tex_upload_transfer = SDL_CreateGPUTransferBuffer(presenter->device, &tbuf_info);
-            if (presenter->tex_upload_transfer) presenter->tex_upload_capacity = cap;
-        }
-        return presenter->tex_upload_transfer;
-    };
-
     for (auto it = cached.first; it != cached.second; ++it) {
         TextureEntry &entry = presenter->textures[it->second];
         if (entry.format_byte == desc.format_byte &&
@@ -1432,12 +1345,35 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
                 if (entry.fingerprint != fp) {
                     // Queued draws sampled the old contents; record them before the upload.
                     if (!presenter->segment.draws.empty()) flushSegment(presenter);
-                    drainRenderThread(presenter);
                     const uint32_t tbuf_size = desc.width * desc.height * 4u;
-                    SDL_GPUTransferBuffer *tbuf = acquire_tex_transfer(tbuf_size);
+                    ++presenter->second_tex_uploads;
+#ifdef __ANDROID__
+                    if (presenter->render_thread.joinable()) {
+                        AsyncRenderJob job{};
+                        job.kind = AsyncRenderJob::Kind::UploadTexture;
+                        job.upload_dst = entry.texture;
+                        job.upload_w = desc.width;
+                        job.upload_h = desc.height;
+                        job.upload_levels = 1u;
+                        job.upload_data.resize(tbuf_size);
+                        const auto *src = static_cast<const uint8_t *>(draw.texture_bytes);
+                        auto *dst = job.upload_data.data();
+                        for (uint32_t y = 0u; y < desc.height; ++y) {
+                            std::memcpy(dst + y * (desc.width * 4u), src + y * desc.pitch, desc.width * 4u);
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(presenter->render_mutex);
+                            presenter->render_queue.push_back(std::move(job));
+                        }
+                        presenter->render_cv.notify_one();
+                        entry.fingerprint = fp;
+                        return entry.texture;
+                    }
+#endif
+                    drainRenderThread(presenter);
+                    SDL_GPUTransferBuffer *tbuf = acquireTexTransfer(presenter, tbuf_size);
                     if (tbuf) {
                         void *map = SDL_MapGPUTransferBuffer(presenter->device, tbuf, true);
-    ++presenter->second_tex_uploads;
                         if (map) {
                             const auto *src = static_cast<const uint8_t *>(draw.texture_bytes);
                             auto *dst = static_cast<uint8_t *>(map);
@@ -1566,52 +1502,78 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
     SDL_GPUTexture *gpu_tex = SDL_CreateGPUTexture(presenter->device, &tex_info);
     if (!gpu_tex) return nullptr;
 
-    drainRenderThread(presenter);
-    SDL_GPUTransferBuffer *tbuf = acquire_tex_transfer(upload_size);
-    if (!tbuf) {
-        SDL_ReleaseGPUTexture(presenter->device, gpu_tex);
-        return nullptr;
-    }
-
-    void *map = SDL_MapGPUTransferBuffer(presenter->device, tbuf, true);
     ++presenter->second_tex_uploads;
-    if (map) {
-        std::memcpy(map, upload_bytes, upload_size);
-        SDL_UnmapGPUTransferBuffer(presenter->device, tbuf);
+#ifdef __ANDROID__
+    if (presenter->render_thread.joinable()) {
+        AsyncRenderJob job{};
+        job.kind = AsyncRenderJob::Kind::UploadTexture;
+        job.upload_dst = gpu_tex;
+        job.upload_w = desc.width;
+        job.upload_h = desc.height;
+        job.upload_levels = levels;
+        job.upload_block_bytes = (compressed && !decompress_dxt)
+            ? ((desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1) ? 8u : 16u) : 0u;
+        job.upload_decompress_dxt = decompress_dxt;
+        if (!unswizzled.empty() && upload_bytes == unswizzled.data()) {
+            job.upload_data = std::move(unswizzled);
+        } else {
+            const auto *raw = static_cast<const uint8_t *>(upload_bytes);
+            job.upload_data.assign(raw, raw + upload_size);
+        }
+        {
+            std::lock_guard<std::mutex> lock(presenter->render_mutex);
+            presenter->render_queue.push_back(std::move(job));
+        }
+        presenter->render_cv.notify_one();
+    } else
+#endif
+    {
+        drainRenderThread(presenter);
+        SDL_GPUTransferBuffer *tbuf = acquireTexTransfer(presenter, upload_size);
+        if (!tbuf) {
+            SDL_ReleaseGPUTexture(presenter->device, gpu_tex);
+            return nullptr;
+        }
 
-        SDL_GPUCommandBuffer *cmdbuf = getCommandBuffer(presenter);
-        SDL_GPUCopyPass *cpass = SDL_BeginGPUCopyPass(cmdbuf);
-        if (cpass) {
-            if (compressed && !decompress_dxt) {
-                const uint32_t block_bytes = (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1) ? 8u : 16u;
-                uint32_t cur_w = desc.width, cur_h = desc.height, cur_offset = 0u;
-                for (uint32_t lvl = 0; lvl < levels; ++lvl) {
-                    SDL_GPUTextureTransferInfo src_info{tbuf, cur_offset, 0, 0};
-                    SDL_GPUTextureRegion dst_reg{gpu_tex, lvl, 0, 0, 0, 0, cur_w, cur_h, 1};
+        void *map = SDL_MapGPUTransferBuffer(presenter->device, tbuf, true);
+        if (map) {
+            std::memcpy(map, upload_bytes, upload_size);
+            SDL_UnmapGPUTransferBuffer(presenter->device, tbuf);
+
+            SDL_GPUCommandBuffer *cmdbuf = getCommandBuffer(presenter);
+            SDL_GPUCopyPass *cpass = SDL_BeginGPUCopyPass(cmdbuf);
+            if (cpass) {
+                if (compressed && !decompress_dxt) {
+                    const uint32_t block_bytes = (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1) ? 8u : 16u;
+                    uint32_t cur_w = desc.width, cur_h = desc.height, cur_offset = 0u;
+                    for (uint32_t lvl = 0; lvl < levels; ++lvl) {
+                        SDL_GPUTextureTransferInfo src_info{tbuf, cur_offset, 0, 0};
+                        SDL_GPUTextureRegion dst_reg{gpu_tex, lvl, 0, 0, 0, 0, cur_w, cur_h, 1};
+                        SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
+
+                        uint32_t row_pitch = ((cur_w + 3u) / 4u) * block_bytes;
+                        cur_offset += row_pitch * ((cur_h + 3u) / 4u);
+                        cur_w = cur_w > 1u ? cur_w / 2u : 1u;
+                        cur_h = cur_h > 1u ? cur_h / 2u : 1u;
+                    }
+                } else if (decompress_dxt) {
+                    uint32_t cur_w = desc.width, cur_h = desc.height, cur_offset = 0u;
+                    for (uint32_t lvl = 0; lvl < levels; ++lvl) {
+                        SDL_GPUTextureTransferInfo src_info{tbuf, cur_offset, cur_w, cur_h};
+                        SDL_GPUTextureRegion dst_reg{gpu_tex, lvl, 0, 0, 0, 0, cur_w, cur_h, 1};
+                        SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
+
+                        cur_offset += cur_w * cur_h * 4u;
+                        cur_w = cur_w > 1u ? cur_w / 2u : 1u;
+                        cur_h = cur_h > 1u ? cur_h / 2u : 1u;
+                    }
+                } else {
+                    SDL_GPUTextureTransferInfo src_info{tbuf, 0, desc.width, desc.height};
+                    SDL_GPUTextureRegion dst_reg{gpu_tex, 0, 0, 0, 0, 0, desc.width, desc.height, 1};
                     SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
-
-                    uint32_t row_pitch = ((cur_w + 3u) / 4u) * block_bytes;
-                    cur_offset += row_pitch * ((cur_h + 3u) / 4u);
-                    cur_w = cur_w > 1u ? cur_w / 2u : 1u;
-                    cur_h = cur_h > 1u ? cur_h / 2u : 1u;
                 }
-            } else if (decompress_dxt) {
-                uint32_t cur_w = desc.width, cur_h = desc.height, cur_offset = 0u;
-                for (uint32_t lvl = 0; lvl < levels; ++lvl) {
-                    SDL_GPUTextureTransferInfo src_info{tbuf, cur_offset, cur_w, cur_h};
-                    SDL_GPUTextureRegion dst_reg{gpu_tex, lvl, 0, 0, 0, 0, cur_w, cur_h, 1};
-                    SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
-
-                    cur_offset += cur_w * cur_h * 4u;
-                    cur_w = cur_w > 1u ? cur_w / 2u : 1u;
-                    cur_h = cur_h > 1u ? cur_h / 2u : 1u;
-                }
-            } else {
-                SDL_GPUTextureTransferInfo src_info{tbuf, 0, desc.width, desc.height};
-                SDL_GPUTextureRegion dst_reg{gpu_tex, 0, 0, 0, 0, 0, desc.width, desc.height, 1};
-                SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
+                SDL_EndGPUCopyPass(cpass);
             }
-            SDL_EndGPUCopyPass(cpass);
         }
     }
 
@@ -2580,6 +2542,7 @@ std::string buildGlslFragmentShader(const RecompD3dVertexLayout &layout, uint32_
 // shaderc.dll beside the runner.
 typedef void *(*ShadercCompilerInitFn)();
 typedef void *(*ShadercCompileOptionsInitFn)();
+typedef void (*ShadercCompileOptionsSetOptLevelFn)(void *, int);
 typedef void *(*ShadercCompileIntoSpvFn)(void *, const char *, size_t, int, const char *, const char *, void *);
 typedef int (*ShadercResultStatusFn)(void *);
 typedef const char *(*ShadercResultErrorFn)(void *);
@@ -2589,6 +2552,7 @@ typedef void (*ShadercResultReleaseFn)(void *);
 
 static ShadercCompilerInitFn s_shaderc_init = nullptr;
 static ShadercCompileOptionsInitFn s_shaderc_opt_init = nullptr;
+static ShadercCompileOptionsSetOptLevelFn s_shaderc_opt_set_level = nullptr;
 static ShadercCompileIntoSpvFn s_shaderc_compile = nullptr;
 static ShadercResultStatusFn s_shaderc_status = nullptr;
 static ShadercResultErrorFn s_shaderc_error = nullptr;
@@ -2600,6 +2564,7 @@ static ShadercResultReleaseFn s_shaderc_res_release = nullptr;
 extern "C" {
 void *shaderc_compiler_initialize(void);
 void *shaderc_compile_options_initialize(void);
+void shaderc_compile_options_set_optimization_level(void *, int);
 void *shaderc_compile_into_spv(void *, const char *, size_t, int, const char *, const char *, void *);
 int shaderc_result_get_compilation_status(void *);
 const char *shaderc_result_get_error_message(void *);
@@ -2613,6 +2578,7 @@ static bool loadShadercSymbols() {
 #ifdef RECOMP_SHADERC_STATIC
     s_shaderc_init = shaderc_compiler_initialize;
     s_shaderc_opt_init = shaderc_compile_options_initialize;
+    s_shaderc_opt_set_level = shaderc_compile_options_set_optimization_level;
     s_shaderc_compile = shaderc_compile_into_spv;
     s_shaderc_status = shaderc_result_get_compilation_status;
     s_shaderc_error = shaderc_result_get_error_message;
@@ -2640,6 +2606,7 @@ static bool loadShadercSymbols() {
     if (!h) return false;
     s_shaderc_init = (ShadercCompilerInitFn)SDL_LoadFunction(h, "shaderc_compiler_initialize");
     s_shaderc_opt_init = (ShadercCompileOptionsInitFn)SDL_LoadFunction(h, "shaderc_compile_options_initialize");
+    s_shaderc_opt_set_level = (ShadercCompileOptionsSetOptLevelFn)SDL_LoadFunction(h, "shaderc_compile_options_set_optimization_level");
     s_shaderc_compile = (ShadercCompileIntoSpvFn)SDL_LoadFunction(h, "shaderc_compile_into_spv");
     s_shaderc_status = (ShadercResultStatusFn)SDL_LoadFunction(h, "shaderc_result_get_compilation_status");
     s_shaderc_error = (ShadercResultErrorFn)SDL_LoadFunction(h, "shaderc_result_get_error_message");
@@ -2668,7 +2635,9 @@ static std::mutex s_compiler_mutex;
 static std::vector<uint32_t> compileGlslToSpirv(const std::string &source, SDL_GPUShaderStage stage) {
     std::vector<uint32_t> spv;
     const uint32_t stage_id = (stage == SDL_GPU_SHADERSTAGE_VERTEX) ? 0u : 1u;
-    if (projecttenshin::vulkan::spirv_cache_load(source, stage_id, spv)) {
+    // Salt cache key with opt=perf so previously cached -O0 SPIR-V shaders upgrade cleanly.
+    const std::string cache_source = source + "\n// opt=perf\n";
+    if (projecttenshin::vulkan::spirv_cache_load(cache_source, stage_id, spv)) {
         return spv;
     }
     if (!loadShaderc()) {
@@ -2687,6 +2656,10 @@ static std::vector<uint32_t> compileGlslToSpirv(const std::string &source, SDL_G
         s_persistent_compiler = s_shaderc_init();
         if (s_shaderc_opt_init) {
             s_persistent_options = s_shaderc_opt_init();
+            if (s_persistent_options && s_shaderc_opt_set_level) {
+                // shaderc_optimization_level_performance = 2
+                s_shaderc_opt_set_level(s_persistent_options, 2);
+            }
         }
     }
     if (!s_persistent_compiler) return spv;
@@ -2698,7 +2671,7 @@ static std::vector<uint32_t> compileGlslToSpirv(const std::string &source, SDL_G
         if (len >= 4 && (len % 4 == 0)) {
             spv.resize(len / 4);
             std::memcpy(spv.data(), s_shaderc_bytes(result), len);
-            projecttenshin::vulkan::spirv_cache_save(source, stage_id, spv);
+            projecttenshin::vulkan::spirv_cache_save(cache_source, stage_id, spv);
         }
     } else if (s_shaderc_error) {
         std::fprintf(stderr, "[presenter] shaderc compilation failed: %s\n", s_shaderc_error(result));
@@ -3748,6 +3721,54 @@ void renderThreadMain(RecompD3dPresenter *p)
                 SDL_CopyGPUTextureToTexture(copypass, &src_loc, &dst_loc, mainWidth(p), mainHeight(p), 1, false);
                 SDL_EndGPUCopyPass(copypass);
                 if (p->copy_mips) SDL_GenerateMipmapsForGPUTexture(cmdbuf, job.copy_dst);
+            }
+        } else if (job.kind == AsyncRenderJob::Kind::UploadTexture) {
+            if (job.upload_dst && !job.upload_data.empty()) {
+                SDL_GPUTransferBuffer *tbuf = acquireTexTransfer(
+                    p, static_cast<uint32_t>(job.upload_data.size()));
+                if (tbuf) {
+                    void *map = SDL_MapGPUTransferBuffer(p->device, tbuf, true);
+                    if (map) {
+                        std::memcpy(map, job.upload_data.data(), job.upload_data.size());
+                        SDL_UnmapGPUTransferBuffer(p->device, tbuf);
+                        SDL_GPUCommandBuffer *cmdbuf = getCommandBuffer(p);
+                        SDL_GPUCopyPass *cpass = SDL_BeginGPUCopyPass(cmdbuf);
+                        if (cpass) {
+                            if (job.upload_block_bytes > 0u) {
+                                uint32_t cur_w = job.upload_w, cur_h = job.upload_h, cur_offset = 0u;
+                                for (uint32_t lvl = 0u; lvl < job.upload_levels; ++lvl) {
+                                    SDL_GPUTextureTransferInfo src_info{tbuf, cur_offset, 0, 0};
+                                    SDL_GPUTextureRegion dst_reg{job.upload_dst, lvl, 0, 0, 0, 0, cur_w, cur_h, 1};
+                                    SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
+                                    uint32_t row_pitch = ((cur_w + 3u) / 4u) * job.upload_block_bytes;
+                                    cur_offset += row_pitch * ((cur_h + 3u) / 4u);
+                                    cur_w = cur_w > 1u ? cur_w / 2u : 1u;
+                                    cur_h = cur_h > 1u ? cur_h / 2u : 1u;
+                                }
+                            } else if (job.upload_decompress_dxt) {
+                                uint32_t cur_w = job.upload_w, cur_h = job.upload_h, cur_offset = 0u;
+                                for (uint32_t lvl = 0u; lvl < job.upload_levels; ++lvl) {
+                                    SDL_GPUTextureTransferInfo src_info{tbuf, cur_offset, cur_w, cur_h};
+                                    SDL_GPUTextureRegion dst_reg{job.upload_dst, lvl, 0, 0, 0, 0, cur_w, cur_h, 1};
+                                    SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
+                                    cur_offset += cur_w * cur_h * 4u;
+                                    cur_w = cur_w > 1u ? cur_w / 2u : 1u;
+                                    cur_h = cur_h > 1u ? cur_h / 2u : 1u;
+                                }
+                            } else {
+                                SDL_GPUTextureTransferInfo src_info{tbuf, 0, job.upload_w, job.upload_h};
+                                SDL_GPUTextureRegion dst_reg{job.upload_dst, 0, 0, 0, 0, 0, job.upload_w, job.upload_h, 1};
+                                SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
+                            }
+                            SDL_EndGPUCopyPass(cpass);
+                        }
+                    }
+                }
+            }
+        } else if (job.kind == AsyncRenderJob::Kind::Gamma) {
+            p->gamma_enabled = job.gamma_enabled;
+            if (job.gamma_enabled && job.gamma_ramp.size() == 256u * 4u) {
+                std::memcpy(p->gamma_ramp, job.gamma_ramp.data(), sizeof p->gamma_ramp);
             }
         } else if (job.kind == AsyncRenderJob::Kind::Flush) {
             const bool can_merge_clear = has_pending_clear && !job.segment.draws.empty() &&
@@ -5137,16 +5158,36 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         drainRenderThread(presenter);
         return submitShape(presenter, command->data.shape);
     case RECOMP_D3D_PRESENTER_COMMAND_GAMMA: {
-        drainRenderThread(presenter);
         const auto &ramp = command->data.gamma;
         bool enabled = false;
+        float staged[256][4]{};
         for (unsigned i = 0u; i < 256u; ++i) {
             for (unsigned channel = 0u; channel < 3u; ++channel) {
-                presenter->gamma_ramp[i][channel] = ramp[channel][i] / 255.0f;
+                staged[i][channel] = ramp[channel][i] / 255.0f;
                 enabled |= ramp[channel][i] != i;
             }
         }
         if (enabled && !ensureGammaPass(presenter)) return RECOMP_D3D_PRESENTER_HOST_FAILURE;
+#ifdef __ANDROID__
+        if (presenter->render_thread.joinable()) {
+            AsyncRenderJob job{};
+            job.kind = AsyncRenderJob::Kind::Gamma;
+            job.gamma_enabled = enabled;
+            if (enabled) {
+                job.gamma_ramp.assign(&staged[0][0], &staged[0][0] + 256u * 4u);
+            }
+            {
+                std::lock_guard<std::mutex> lock(presenter->render_mutex);
+                presenter->render_queue.push_back(std::move(job));
+            }
+            presenter->render_cv.notify_one();
+            return RECOMP_D3D_PRESENTER_OK;
+        }
+#endif
+        drainRenderThread(presenter);
+        if (enabled) {
+            std::memcpy(presenter->gamma_ramp, staged, sizeof presenter->gamma_ramp);
+        }
         presenter->gamma_enabled = enabled;
         return RECOMP_D3D_PRESENTER_OK;
     }
