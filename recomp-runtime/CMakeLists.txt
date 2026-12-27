@@ -94,7 +94,7 @@ else()
     # 24.04 has no package). Hosts with neither only configure, which the
     # tools tests do without it.
     option(RECOMP_FETCH_SDL3 "Build SDL3 when the system has none" OFF)
-    find_package(SDL3 QUIET)
+    find_package(SDL3 3.4 QUIET)
     if(APPLE AND NOT SDL3_FOUND)
         message(FATAL_ERROR "SDL3 is required: brew install sdl3")
     endif()
