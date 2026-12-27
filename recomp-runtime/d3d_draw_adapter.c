@@ -14,6 +14,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
 
 #ifdef RECOMP_DOAXBV_BINDINGS
 enum {
@@ -413,8 +416,21 @@ static uint32_t index_range(const uint8_t *indices, uint32_t count, uint32_t *sm
 {
     uint32_t largest = 0u;
     uint32_t least = 0xffffu;
-
-    for (uint32_t i = 0u; i < count; ++i) {
+    uint32_t i = 0u;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (count >= 8u) {
+        uint16x8_t vmin = vdupq_n_u16(0xffffu);
+        uint16x8_t vmax = vdupq_n_u16(0u);
+        for (; i + 8u <= count; i += 8u) {
+            uint16x8_t v = vld1q_u16((const uint16_t *)(indices + i * 2u));
+            vmin = vminq_u16(vmin, v);
+            vmax = vmaxq_u16(vmax, v);
+        }
+        least = vminvq_u16(vmin);
+        largest = vmaxvq_u16(vmax);
+    }
+#endif
+    for (; i < count; ++i) {
         uint16_t value;
 
         memcpy(&value, indices + i * 2u, sizeof value);

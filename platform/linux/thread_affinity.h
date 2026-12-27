@@ -159,12 +159,17 @@ inline ClusterTopology classify_topology(const std::vector<CpuCoreInfo> &cores) 
     topo.heterogeneous = true;
     const unsigned long top_freq = tiers.front();
     const unsigned long low_freq = tiers.back();
+    // On 4-tier SoCs (e.g. Snapdragon 8s Gen 4: 3.21 / 3.01 / 2.80 / 2.01 GHz),
+    // treat only the top two tiers as Gold/Prime so the single-threaded guest
+    // stays on the fastest big/prime cores and never drifts to slower mid cores.
+    const unsigned long gold_floor = (tiers.size() >= 4) ? tiers[1] : (low_freq + 50001ul);
 
     for (const auto &c : cores) {
         if (c.max_freq_khz + 50000ul >= top_freq) {
             topo.prime_cores.push_back(c.id);
             topo.gold_cores.push_back(c.id);
-        } else if (tiers.size() >= 3 && c.max_freq_khz > low_freq + 50000ul) {
+        } else if (tiers.size() >= 3 && c.max_freq_khz + 50000ul >= gold_floor &&
+                   c.max_freq_khz > low_freq + 50000ul) {
             topo.gold_cores.push_back(c.id);
         } else {
             topo.silver_cores.push_back(c.id);

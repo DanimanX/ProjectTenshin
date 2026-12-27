@@ -8,11 +8,15 @@
 #include "d3d_vertex_program.h"
 #include "widescreen.h"
 #include "../platform/linux/vulkan_freedreno.h"
+#ifdef __ANDROID__
+#include "../platform/linux/thread_affinity.h"
+#endif
 
 #include <SDL3/SDL.h>
 #ifdef __ANDROID__
 #include <android/log.h>
 #include <dlfcn.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -20,9 +24,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -308,9 +314,12 @@ uint64_t textureFingerprint(const void *bytes, uint32_t count)
 // sampled texture fingerprint would let two programs share one shader.
 uint64_t programHash(const uint32_t (*tokens)[4], uint32_t count)
 {
-    const auto *data = reinterpret_cast<const uint8_t *>(tokens);
-    uint64_t hash = 0xcbf29ce484222325ull;
-    for (uint32_t i = 0u; i < count * 16u; ++i) hash = (hash ^ data[i]) * 0x100000001b3ull;
+    uint64_t hash = 0xcbf29ce484222325ull ^ count;
+    const auto *words = reinterpret_cast<const uint64_t *>(tokens);
+    const uint32_t word_count = count * 2u;
+    for (uint32_t i = 0u; i < word_count; ++i) {
+        hash = (hash ^ words[i]) * 0x100000001b3ull;
+    }
     return hash;
 }
 
@@ -563,7 +572,7 @@ struct AndroidAdpfHint {
     std::chrono::steady_clock::time_point frame_start{};
     bool frame_started = false;
 
-    void init() {
+    void init(int32_t guest_tid, int32_t render_tid) {
         void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
         if (!lib) return;
         using GetMgrFn = void *(*)();
@@ -577,12 +586,15 @@ struct AndroidAdpfHint {
         if (!get_mgr || !create || !report_work) return;
         manager = get_mgr();
         if (!manager) return;
-        const int32_t tid = static_cast<int32_t>(gettid());
-        // 16.667 ms target work duration for locked 60 FPS.
-        session = create(manager, &tid, 1u, 16666667LL);
+        int32_t tids[2] = {guest_tid, render_tid};
+        const size_t count = (render_tid > 0 && render_tid != guest_tid) ? 2u : 1u;
+        // 13.5 ms target work duration gives 3.17 ms headroom below 16.67 ms so
+        // Qualcomm WALT / HyperOS keeps Prime + Big cores boosted on heavy stages.
+        session = create(manager, tids, count, 13500000LL);
         if (session) {
             __android_log_print(ANDROID_LOG_INFO, "ProjectTenshinPerf",
-                                "ADPF PerformanceHint session active (tid=%d, target=16.67ms)", tid);
+                                "ADPF PerformanceHint session active (guest=%d render=%d target=13.5ms)",
+                                guest_tid, render_tid);
         }
     }
 
@@ -604,6 +616,21 @@ struct AndroidAdpfHint {
         }
         session = nullptr;
     }
+};
+
+struct AsyncRenderJob {
+    enum class Kind { Clear, Flush, Present } kind = Kind::Flush;
+    SDL_GPUTexture *clear_color_tex = nullptr;
+    SDL_GPUTexture *clear_depth_tex = nullptr;
+    bool clear_color = false;
+    bool clear_depth = false;
+    bool clear_stencil = false;
+    uint32_t color = 0u;
+    float z = 1.0f;
+    uint32_t stencil = 0u;
+    DrawSegment segment;
+    std::vector<SDL_GPUTexture *> retired;
+    RecompOverlayText overlay{};
 };
 #endif
 
@@ -686,10 +713,20 @@ struct RecompD3dPresenter {
     uint32_t second_tex_uploads = 0u;
     uint32_t second_pipes = 0u;
     double second_flush_ms = 0.0;
+    double second_draw_ms = 0.0;
     double second_swap_ms = 0.0;
     double second_submit_ms = 0.0;
 #ifdef __ANDROID__
     AndroidAdpfHint adpf;
+    // Dedicated Vulkan render thread offloading flushSegment + Present off the guest core.
+    std::thread render_thread;
+    std::mutex render_mutex;
+    std::condition_variable render_cv;
+    std::deque<AsyncRenderJob> render_queue;
+    std::atomic<int32_t> render_tid{0};
+    bool render_busy = false;
+    bool render_stop = false;
+    uint32_t render_pending_presents = 0u;
 #endif
 
     float scale = 1.0f;
@@ -858,11 +895,12 @@ void reportPerformance(RecompD3dPresenter *presenter)
     const uint32_t frames = presenter->second_presents - 1u;
 #ifdef __ANDROID__
     __android_log_print(ANDROID_LOG_INFO, "ProjectTenshinPerf",
-        "present=%u fps=%.2f frame_ms=%.2f max_ms=%.1f draws=%u flushes=%u tex_up=%u pipes=%u flush_ms=%.2f swap_ms=%.2f submit_ms=%.2f",
+        "present=%u fps=%.2f frame_ms=%.2f max_ms=%.1f draws=%u flushes=%u tex_up=%u pipes=%u draw_ms=%.2f flush_ms=%.2f swap_ms=%.2f submit_ms=%.2f",
         presenter->present_count, frames * 1000.0 / elapsed_ms, elapsed_ms / frames,
         presenter->second_max_ms, presenter->draw_count / frames,
         presenter->second_flushes / frames, presenter->second_tex_uploads / frames,
-        presenter->second_pipes, presenter->second_flush_ms / frames,
+        presenter->second_pipes, presenter->second_draw_ms / frames,
+        presenter->second_flush_ms / frames,
         presenter->second_swap_ms / frames, presenter->second_submit_ms / frames);
 #else
     std::fprintf(stderr, "recomp performance: present=%u fps=%.2f frame_ms=%.3f max_ms=%.1f draws=%u\n",
@@ -875,6 +913,7 @@ void reportPerformance(RecompD3dPresenter *presenter)
     presenter->second_flushes = 0u;
     presenter->second_tex_uploads = 0u;
     presenter->second_pipes = 0u;
+    presenter->second_draw_ms = 0.0;
     presenter->second_flush_ms = 0.0;
     presenter->second_swap_ms = 0.0;
     presenter->second_submit_ms = 0.0;
@@ -1226,6 +1265,7 @@ bool ensureDynamicBuffers(RecompD3dPresenter *presenter, uint32_t req_vbytes, ui
 }
 
 void flushSegment(RecompD3dPresenter *presenter);
+void drainRenderThread(RecompD3dPresenter *presenter);
 
 SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPresenterDrawCommand &draw)
 {
@@ -1240,6 +1280,7 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
         const bool front = draw.texture_is_front_buffer;
         SDL_GPUTexture *copy = front ? presenter->frontbuffer_copy : presenter->backbuffer_copy;
         if (front && presenter->frontbuffer_used) return copy;
+        drainRenderThread(presenter);
         if (front) presenter->frontbuffer_used = true;
         ensureBackbufferResolved(presenter);
         SDL_GPUCommandBuffer *cmdbuf = getCommandBuffer(presenter);
@@ -1334,6 +1375,7 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
                 if (entry.fingerprint != fp) {
                     // Queued draws sampled the old contents; record them before the upload.
                     if (!presenter->segment.draws.empty()) flushSegment(presenter);
+                    drainRenderThread(presenter);
                     const uint32_t tbuf_size = desc.width * desc.height * 4u;
                     SDL_GPUTransferBuffer *tbuf = acquire_tex_transfer(tbuf_size);
                     if (tbuf) {
@@ -1467,6 +1509,7 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
     SDL_GPUTexture *gpu_tex = SDL_CreateGPUTexture(presenter->device, &tex_info);
     if (!gpu_tex) return nullptr;
 
+    drainRenderThread(presenter);
     SDL_GPUTransferBuffer *tbuf = acquire_tex_transfer(upload_size);
     if (!tbuf) {
         SDL_ReleaseGPUTexture(presenter->device, gpu_tex);
@@ -3123,11 +3166,14 @@ SDL_GPUGraphicsPipeline *getOrCreatePipeline(RecompD3dPresenter *presenter,
     return pipe;
 }
 
-void flushSegment(RecompD3dPresenter *presenter)
+void flushSegmentNow(RecompD3dPresenter *presenter, DrawSegment &seg,
+                     std::vector<SDL_GPUTexture *> &retired)
 {
-    DrawSegment &seg = presenter->segment;
     if (seg.draws.empty()) {
-        releaseRetiredTextures(presenter);
+        for (SDL_GPUTexture *tex : retired) {
+            if (tex) SDL_ReleaseGPUTexture(presenter->device, tex);
+        }
+        retired.clear();
         return;
     }
     const auto flush_t0 = std::chrono::steady_clock::now();
@@ -3144,7 +3190,10 @@ void flushSegment(RecompD3dPresenter *presenter)
             seg.index_data.clear();
             seg.uniform_data.clear();
             seg.water_depth_pending = false;
-            releaseRetiredTextures(presenter);
+            for (SDL_GPUTexture *tex : retired) {
+                if (tex) SDL_ReleaseGPUTexture(presenter->device, tex);
+            }
+            retired.clear();
             return;
         }
     }
@@ -3210,7 +3259,6 @@ void flushSegment(RecompD3dPresenter *presenter)
 
         SDL_GPUGraphicsPipeline *last_pipe = nullptr;
         uint32_t last_v_offset = UINT32_MAX;
-        uint32_t last_i_offset = UINT32_MAX;
         uint32_t last_vs_offset = UINT32_MAX;
         uint32_t last_vs_size = 0;
         uint32_t last_fs_offset = UINT32_MAX;
@@ -3225,6 +3273,13 @@ void flushSegment(RecompD3dPresenter *presenter)
         uint64_t last_constant_color = UINT64_MAX;
         int last_stencil_ref = -1;
         SDL_GPUViewport last_viewport = viewport;
+
+        // Bind the segment's index buffer ONCE and pass (q.index_offset >> 1) as first_index
+        // to SDL_DrawGPUIndexedPrimitives — eliminates up to 1,800+ vkCmdBindIndexBuffer calls/frame.
+        if (seg_i_bytes > 0u) {
+            SDL_GPUBufferBinding ibinding{presenter->draw_index_buffer, seg_i_base};
+            SDL_BindGPUIndexBuffer(rpass, &ibinding, SDL_GPU_INDEXELEMENTSIZE_16BIT);
+        }
 
         for (const QueuedDraw &q : seg.draws) {
             if (!q.pipeline) continue;
@@ -3241,13 +3296,6 @@ void flushSegment(RecompD3dPresenter *presenter)
                 last_v_offset = cur_v_offset;
             }
 
-            const uint32_t cur_i_offset = seg_i_base + q.index_offset;
-            if (cur_i_offset != last_i_offset) {
-                SDL_GPUBufferBinding ibinding{presenter->draw_index_buffer, cur_i_offset};
-                SDL_BindGPUIndexBuffer(rpass, &ibinding, SDL_GPU_INDEXELEMENTSIZE_16BIT);
-                last_i_offset = cur_i_offset;
-            }
-
             if (q.uniform_offset != last_vs_offset || q.vs_uniform_size != last_vs_size) {
                 SDL_PushGPUVertexUniformData(cmdbuf, 0, &seg.uniform_data[q.uniform_offset], q.vs_uniform_size * sizeof(float));
                 last_vs_offset = q.uniform_offset;
@@ -3259,7 +3307,14 @@ void flushSegment(RecompD3dPresenter *presenter)
                 last_program_offset = q.program_offset;
             }
 
-            if (q.uniform_offset != last_fs_offset || q.fs_uniform_size != last_fs_size) {
+            // Fragment shader never reads wvp[4] (floats 0..63); skip pushing fragment
+            // uniforms if floats 64..fs_uniform_size-1 are identical to the previous draw.
+            const bool fs_changed = (last_fs_offset == UINT32_MAX || q.fs_uniform_size != last_fs_size) ||
+                (q.uniform_offset != last_fs_offset &&
+                 std::memcmp(&seg.uniform_data[q.uniform_offset + 64u],
+                             &seg.uniform_data[last_fs_offset + 64u],
+                             (q.fs_uniform_size - 64u) * sizeof(float)) != 0);
+            if (fs_changed) {
                 SDL_PushGPUFragmentUniformData(cmdbuf, 0, &seg.uniform_data[q.uniform_offset], q.fs_uniform_size * sizeof(float));
                 last_fs_offset = q.uniform_offset;
                 last_fs_size = q.fs_uniform_size;
@@ -3316,7 +3371,7 @@ void flushSegment(RecompD3dPresenter *presenter)
                 last_stencil_ref = q.stencil_ref;
             }
 
-            SDL_DrawGPUIndexedPrimitives(rpass, q.index_count, 1, 0, q.base_vertex, 0);
+            SDL_DrawGPUIndexedPrimitives(rpass, q.index_count, 1, q.index_offset >> 1u, q.base_vertex, 0);
         }
         SDL_EndGPURenderPass(rpass);
     }
@@ -3368,10 +3423,205 @@ void flushSegment(RecompD3dPresenter *presenter)
     seg.index_data.clear();
     seg.uniform_data.clear();
     seg.water_depth_pending = false;
-    releaseRetiredTextures(presenter);
+    for (SDL_GPUTexture *tex : retired) {
+        if (tex) SDL_ReleaseGPUTexture(presenter->device, tex);
+    }
+    retired.clear();
     presenter->second_flush_ms += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - flush_t0).count();
 }
+
+void drainRenderThread(RecompD3dPresenter *presenter)
+{
+#ifdef __ANDROID__
+    if (!presenter->render_thread.joinable()) return;
+    std::unique_lock<std::mutex> lock(presenter->render_mutex);
+    presenter->render_cv.wait(lock, [&]() {
+        return presenter->render_queue.empty() && !presenter->render_busy;
+    });
+#else
+    (void)presenter;
+#endif
+}
+
+void flushSegment(RecompD3dPresenter *presenter)
+{
+#ifdef __ANDROID__
+    if (presenter->render_thread.joinable()) {
+        if (presenter->segment.draws.empty() && presenter->retired_textures.empty()) return;
+        AsyncRenderJob job{};
+        job.kind = AsyncRenderJob::Kind::Flush;
+        job.segment = std::move(presenter->segment);
+        job.retired = std::move(presenter->retired_textures);
+        presenter->segment = DrawSegment{};
+        presenter->retired_textures.clear();
+        {
+            std::lock_guard<std::mutex> lock(presenter->render_mutex);
+            presenter->render_queue.push_back(std::move(job));
+        }
+        presenter->render_cv.notify_one();
+        return;
+    }
+#endif
+    flushSegmentNow(presenter, presenter->segment, presenter->retired_textures);
+}
+
+#ifdef __ANDROID__
+void executeClearNow(RecompD3dPresenter *presenter, const AsyncRenderJob &job)
+{
+    SDL_GPUCommandBuffer *cmdbuf = getCommandBuffer(presenter);
+    SDL_GPUColorTargetInfo color_info{};
+    color_info.texture = job.clear_color_tex;
+    const bool is_main = (job.clear_color_tex == presenter->backbuffer_color);
+    color_info.store_op = SDL_GPU_STOREOP_STORE;
+    if (is_main) {
+        presenter->backbuffer_resolved = false;
+    }
+    if (job.clear_color) {
+        color_info.load_op = SDL_GPU_LOADOP_CLEAR;
+        constexpr float b2f = 1.0f / 255.0f;
+        color_info.clear_color.r = static_cast<float>((job.color >> 16u) & 0xffu) * b2f;
+        color_info.clear_color.g = static_cast<float>((job.color >> 8u) & 0xffu) * b2f;
+        color_info.clear_color.b = static_cast<float>(job.color & 0xffu) * b2f;
+        color_info.clear_color.a = static_cast<float>((job.color >> 24u) & 0xffu) * b2f;
+    } else {
+        color_info.load_op = SDL_GPU_LOADOP_LOAD;
+    }
+
+    SDL_GPUDepthStencilTargetInfo depth_info{};
+    const bool use_depth = (job.clear_depth_tex != nullptr) && (job.clear_depth || job.clear_stencil);
+    if (use_depth) {
+        depth_info.texture = job.clear_depth_tex;
+        depth_info.load_op = job.clear_depth ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+        depth_info.store_op = SDL_GPU_STOREOP_STORE;
+        depth_info.clear_depth = job.z;
+        depth_info.stencil_load_op = job.clear_stencil ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+        depth_info.stencil_store_op = SDL_GPU_STOREOP_STORE;
+        depth_info.clear_stencil = static_cast<Uint8>(job.stencil);
+    }
+
+    SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmdbuf, &color_info, 1, use_depth ? &depth_info : nullptr);
+    if (pass) SDL_EndGPURenderPass(pass);
+}
+
+void executePresentNow(RecompD3dPresenter *presenter, const RecompOverlayText &overlay)
+{
+    ensureBackbufferResolved(presenter);
+    SDL_GPUCommandBuffer *cmdbuf = getCommandBuffer(presenter);
+    SDL_GPUTexture *shown = presenter->backbuffer_resolve;
+    if (presenter->gamma_enabled) {
+        SDL_GPUColorTargetInfo gamma_target{};
+        gamma_target.texture = presenter->gamma_target;
+        gamma_target.load_op = SDL_GPU_LOADOP_DONT_CARE;
+        gamma_target.store_op = SDL_GPU_STOREOP_STORE;
+        if (SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmdbuf, &gamma_target, 1, nullptr)) {
+            SDL_BindGPUGraphicsPipeline(pass, presenter->gamma_pipeline);
+            const SDL_GPUTextureSamplerBinding pixels{presenter->backbuffer_resolve, presenter->point_sampler};
+            SDL_BindGPUFragmentSamplers(pass, 0, &pixels, 1);
+            SDL_PushGPUFragmentUniformData(cmdbuf, 0, presenter->gamma_ramp, sizeof presenter->gamma_ramp);
+            SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+            SDL_EndGPURenderPass(pass);
+            shown = presenter->gamma_target;
+        }
+    }
+    SDL_GPUTexture *swapchain_tex = nullptr;
+    Uint32 swap_w = 0, swap_h = 0;
+    const auto swap_t0 = std::chrono::steady_clock::now();
+    const bool got_swapchain = SDL_WaitAndAcquireGPUSwapchainTexture(
+            cmdbuf, presenter->window, &swapchain_tex, &swap_w, &swap_h);
+    presenter->second_swap_ms += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - swap_t0).count();
+    if (got_swapchain && swapchain_tex && swap_w > 0 && swap_h > 0) {
+        SDL_GPUBlitInfo blit{};
+        blit.destination.texture = swapchain_tex;
+        const float src_aspect = static_cast<float>(
+            presentClientWidth(presenter, mainHeight(presenter))) / mainHeight(presenter);
+        const float dst_aspect = static_cast<float>(swap_w) / swap_h;
+        int dst_x = 0, dst_y = 0, dst_w = swap_w, dst_h = swap_h;
+        if (dst_aspect > src_aspect) {
+            dst_w = static_cast<int>(swap_h * src_aspect + 0.5f);
+            dst_x = (swap_w - dst_w) / 2;
+        } else {
+            dst_h = static_cast<int>(swap_w / src_aspect + 0.5f);
+            dst_y = (swap_h - dst_h) / 2;
+        }
+        blit.source.texture = shown;
+        blit.source.mip_level = 0u;
+        blit.source.w = mainWidth(presenter);
+        blit.source.h = mainHeight(presenter);
+        blit.destination.x = dst_x;
+        blit.destination.y = dst_y;
+        blit.destination.w = dst_w;
+        blit.destination.h = dst_h;
+        blit.load_op = SDL_GPU_LOADOP_CLEAR;
+        blit.clear_color = {0.0f, 0.0f, 0.0f, 1.0f};
+        blit.filter = SDL_GPU_FILTER_LINEAR;
+        SDL_BlitGPUTexture(cmdbuf, &blit);
+        recomp_overlay_sdl_gpu_draw(presenter->device, presenter->window, cmdbuf,
+            swapchain_tex, swap_w, swap_h, &overlay);
+    }
+
+    if (presenter->frontbuffer_copy && presenter->frontbuffer_used) {
+        SDL_GPUCopyPass *copypass = SDL_BeginGPUCopyPass(cmdbuf);
+        if (copypass) {
+            SDL_GPUTextureLocation src_loc{presenter->backbuffer_resolve, 0, 0, 0, 0};
+            SDL_GPUTextureLocation dst_loc{presenter->frontbuffer_copy, 0, 0, 0, 0};
+            SDL_CopyGPUTextureToTexture(copypass, &src_loc, &dst_loc, mainWidth(presenter), mainHeight(presenter), 1, false);
+            SDL_EndGPUCopyPass(copypass);
+        }
+    }
+
+    const auto sub_t0 = std::chrono::steady_clock::now();
+    SDL_SubmitGPUCommandBuffer(cmdbuf);
+    presenter->second_submit_ms += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - sub_t0).count();
+    presenter->current_command_buffer = nullptr;
+}
+
+void renderThreadMain(RecompD3dPresenter *p)
+{
+    projecttenshin::host::pin_guest_thread_performance_cluster();
+    ::setpriority(PRIO_PROCESS, 0, -8);
+    const int32_t tid = static_cast<int32_t>(gettid());
+    p->render_tid.store(tid, std::memory_order_release);
+    __android_log_print(ANDROID_LOG_INFO, "ProjectTenshinPerf",
+                        "Async Vulkan render thread started (tid=%d)", tid);
+    for (;;) {
+        AsyncRenderJob job{};
+        {
+            std::unique_lock<std::mutex> lock(p->render_mutex);
+            p->render_cv.wait(lock, [&]() {
+                return p->render_stop || !p->render_queue.empty();
+            });
+            if (p->render_stop && p->render_queue.empty()) {
+                p->render_busy = false;
+                p->render_cv.notify_all();
+                return;
+            }
+            job = std::move(p->render_queue.front());
+            p->render_queue.pop_front();
+            p->render_busy = true;
+        }
+
+        if (job.kind == AsyncRenderJob::Kind::Clear) {
+            executeClearNow(p, job);
+        } else if (job.kind == AsyncRenderJob::Kind::Flush) {
+            flushSegmentNow(p, job.segment, job.retired);
+        } else if (job.kind == AsyncRenderJob::Kind::Present) {
+            executePresentNow(p, job.overlay);
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(p->render_mutex);
+            if (job.kind == AsyncRenderJob::Kind::Present && p->render_pending_presents > 0u) {
+                --p->render_pending_presents;
+            }
+            p->render_busy = false;
+        }
+        p->render_cv.notify_all();
+    }
+}
+#endif
 
 struct MainTextures {
     SDL_GPUTexture *color = nullptr, *depth = nullptr, *resolve = nullptr, *copy = nullptr, *front = nullptr;
@@ -3481,6 +3731,17 @@ RecompD3dPresenterError submitShape(RecompD3dPresenter *p, const RecompD3dPresen
     // Present and draws read the shape live; the textures only follow the main size (fixed at scale 1).
     if (built && mainWidth(p) == old_w && mainHeight(p) == old_h) return RECOMP_D3D_PRESENTER_OK;
     flushSegment(p);
+#ifdef __ANDROID__
+    if (p->render_thread.joinable()) {
+        drainRenderThread(p);
+        {
+            std::lock_guard<std::mutex> lock(p->render_mutex);
+            p->render_stop = true;
+        }
+        p->render_cv.notify_all();
+        p->render_thread.join();
+    }
+#endif
     if (p->current_command_buffer) {
         SDL_SubmitGPUCommandBuffer(p->current_command_buffer);
         p->current_command_buffer = nullptr;
@@ -3940,9 +4201,6 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     p->draw_index_buffer = ib;
     p->draw_vertex_transfer = vtb;
     p->draw_index_transfer = itb;
-#ifdef __ANDROID__
-    p->adpf.init();
-#endif
 
     std::fprintf(stderr,
         "[presenter] initialized driver=%s scale=%.2f resolution=%ux%u window=%ux%u widescreen=%d msaa=%ux depth=%s a8=%d bc=%d%d%d water=%s freedreno=%d\n",
@@ -3956,6 +4214,16 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
         p->precompile_thread = std::thread(precompileBootShaders, p);
     } catch (const std::system_error &) {
     }
+#ifdef __ANDROID__
+    try {
+        p->render_thread = std::thread(renderThreadMain, p);
+        for (int i = 0; i < 50 && p->render_tid.load(std::memory_order_acquire) == 0; ++i) {
+            SDL_Delay(1);
+        }
+    } catch (const std::system_error &) {
+    }
+    p->adpf.init(static_cast<int32_t>(gettid()), p->render_tid.load(std::memory_order_acquire));
+#endif
 
     active_presenter = p;
     *presenter = p;
@@ -4003,6 +4271,27 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             target_color = rt->texture;
         }
         SDL_GPUTexture *target_depth = lookupDepthTarget(presenter, clear.target);
+
+#ifdef __ANDROID__
+        if (presenter->render_thread.joinable()) {
+            AsyncRenderJob job{};
+            job.kind = AsyncRenderJob::Kind::Clear;
+            job.clear_color_tex = target_color;
+            job.clear_depth_tex = target_depth;
+            job.clear_color = clear.clear_color;
+            job.clear_depth = clear.clear_depth;
+            job.clear_stencil = clear.clear_stencil;
+            job.color = clear.color;
+            job.z = clear.z;
+            job.stencil = clear.stencil;
+            {
+                std::lock_guard<std::mutex> lock(presenter->render_mutex);
+                presenter->render_queue.push_back(std::move(job));
+            }
+            presenter->render_cv.notify_one();
+            return RECOMP_D3D_PRESENTER_OK;
+        }
+#endif
 
         SDL_GPUCommandBuffer *cmdbuf = getCommandBuffer(presenter);
         SDL_GPUColorTargetInfo color_info{};
@@ -4059,6 +4348,34 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         if (present.effective_flags != 5u || present.swap_counter == 0u) {
             return RECOMP_D3D_PRESENTER_UNSUPPORTED_COMMAND;
         }
+
+#ifdef __ANDROID__
+        if (presenter->render_thread.joinable()) {
+            pumpEvents(presenter);
+            if (presenter->close_requested) {
+                return RECOMP_D3D_PRESENTER_CLOSED;
+            }
+            flushSegment(presenter);
+            {
+                // Bound in-flight frames to max 2 (1 rendering, 1 queued) so input latency stays minimal.
+                std::unique_lock<std::mutex> lock(presenter->render_mutex);
+                presenter->render_cv.wait(lock, [&]() {
+                    return presenter->render_pending_presents < 2u;
+                });
+                AsyncRenderJob job{};
+                job.kind = AsyncRenderJob::Kind::Present;
+                recomp_overlay_take(&job.overlay);
+                presenter->render_queue.push_back(std::move(job));
+                ++presenter->render_pending_presents;
+            }
+            presenter->render_cv.notify_one();
+            ++presenter->present_count;
+            presenter->water_depth_live = false;
+            presenter->adpf.onPresent();
+            reportPerformance(presenter);
+            return RECOMP_D3D_PRESENTER_OK;
+        }
+#endif
 
         flushSegment(presenter);
         ensureBackbufferResolved(presenter);
@@ -4221,6 +4538,7 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
     }
 
     case RECOMP_D3D_PRESENTER_COMMAND_DRAW: {
+        const auto draw_t0 = std::chrono::steady_clock::now();
         const auto &draw = command->data.draw;
         if (draw.vertex_bytes == nullptr || draw.index_bytes == nullptr ||
             draw.vertex_stride == 0u || draw.vertex_count == 0u ||
@@ -4400,7 +4718,9 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         SDL_GPUSampler *s1 = (draw.program_alpha_mask || draw.stage1_alpha) ? presenter->program_mask_sampler
             : (draw.has_reflection && !draw.has_alpha_mask) ? s0 : presenter->filter_sampler;
 
-        float constants[kTransformUniformFloats]{};
+        float constants[kTransformUniformFloats];
+        const bool has_directional = draw.directional.enabled && !draw.program_count;
+        std::memset(constants, 0, (has_directional ? kTransformUniformFloats : kHeaderUniformFloats) * sizeof(float));
 
         // Setup draw constants matching D3D11 layout
         std::memcpy(constants, draw.transform, sizeof(draw.transform));
@@ -4570,13 +4890,29 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
 
         if (!reused_uniforms) {
             uniform_offset = static_cast<uint32_t>(udata.size());
-            udata.insert(udata.end(), constants, constants + vs_uniform_size);
+            udata.resize(uniform_offset + vs_uniform_size);
+            std::memcpy(&udata[uniform_offset], constants, vs_uniform_size * sizeof(float));
         }
         uint32_t program_offset = kNoProgramConstants;
         if (draw.program_count) {
-            program_offset = static_cast<uint32_t>(udata.size());
             const float *program_constants = &draw.program_constants[0][0];
-            udata.insert(udata.end(), program_constants, program_constants + kProgramConstantFloats);
+            bool reused_prog = false;
+            if (!presenter->segment.draws.empty()) {
+                const auto &prev = presenter->segment.draws.back();
+                if (prev.program_offset != kNoProgramConstants &&
+                    prev.program_offset + kProgramConstantFloats <= udata.size() &&
+                    std::memcmp(program_constants, &udata[prev.program_offset],
+                                kProgramConstantFloats * sizeof(float)) == 0) {
+                    program_offset = prev.program_offset;
+                    reused_prog = true;
+                }
+            }
+            if (!reused_prog) {
+                program_offset = static_cast<uint32_t>(udata.size());
+                udata.resize(program_offset + kProgramConstantFloats);
+                std::memcpy(&udata[program_offset], program_constants,
+                            kProgramConstantFloats * sizeof(float));
+            }
         }
 
         QueuedDraw q{};
@@ -4628,12 +4964,16 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
 
         presenter->segment.draws.push_back(q);
         ++presenter->draw_count;
+        presenter->second_draw_ms += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - draw_t0).count();
         return RECOMP_D3D_PRESENTER_OK;
     }
 
     case RECOMP_D3D_PRESENTER_COMMAND_SHAPE:
+        drainRenderThread(presenter);
         return submitShape(presenter, command->data.shape);
     case RECOMP_D3D_PRESENTER_COMMAND_GAMMA: {
+        drainRenderThread(presenter);
         const auto &ramp = command->data.gamma;
         bool enabled = false;
         for (unsigned i = 0u; i < 256u; ++i) {
@@ -4662,6 +5002,7 @@ RecompD3dPresenterError recomp_d3d_presenter_release_memory(
         return RECOMP_D3D_PRESENTER_WRONG_THREAD;
     }
     flushSegment(presenter);
+    drainRenderThread(presenter);
 
     if (base >= 0x80000000u && base < 0x84000000u) base -= 0x80000000u;
     if (size == 0u || static_cast<uint64_t>(base) + size > UINT64_C(0x100000000)) {
@@ -4722,6 +5063,17 @@ RecompD3dPresenterError recomp_d3d_presenter_destroy(
         p->precompile_thread.join();
     }
     flushSegment(p);
+#ifdef __ANDROID__
+    if (p->render_thread.joinable()) {
+        drainRenderThread(p);
+        {
+            std::lock_guard<std::mutex> lock(p->render_mutex);
+            p->render_stop = true;
+        }
+        p->render_cv.notify_all();
+        p->render_thread.join();
+    }
+#endif
 
     if (p->current_command_buffer) {
         SDL_SubmitGPUCommandBuffer(p->current_command_buffer);
