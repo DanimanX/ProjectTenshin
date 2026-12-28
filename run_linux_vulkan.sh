@@ -130,14 +130,22 @@ for cand in \
 done
 
 if [ -z "$XBE" ]; then
-  for cand in \
-    "$ROOT/disc/default.xbe" \
-    "$ROOT/disc/DEFAULT.XBE" \
-    "$ROOT/private/play-disc-jp/default.xbe" \
-    "$ROOT/private/play-disc/default.xbe" \
-    "$ROOT/private/play-disc-eur/default.xbe"; do
-    if [ -f "$cand" ]; then
-      XBE="$cand"
+  for dir in \
+    "$ROOT/disc" \
+    "$ROOT/private/play-disc-jp" \
+    "$ROOT/private/play-disc" \
+    "$ROOT/private/play-disc-eur"; do
+    [ -d "$dir" ] || continue
+    for name in default.xbe Default.xbe DEFAULT.XBE; do
+      if [ -f "$dir/$name" ]; then
+        XBE="$dir/$name"
+        break 2
+      fi
+    done
+    # Fallback for any other casing on case-sensitive Linux filesystems (e.g. Default.XBE).
+    found="$(find "$dir" -maxdepth 1 -type f -iname 'default.xbe' -print -quit 2>/dev/null || true)"
+    if [ -n "$found" ]; then
+      XBE="$found"
       break
     fi
   done
