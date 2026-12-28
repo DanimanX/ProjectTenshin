@@ -93,7 +93,7 @@ class BuildGameShTest(unittest.TestCase):
         venv_bin.mkdir(parents=True)
         (venv_bin / "python3").write_text("#!/bin/sh\nexit 99\n")
         (venv_bin / "python3").chmod(0o755)
-        (venv_bin / "pip").write_text("#!/home/olduser/ProjectTenshin/private/venv/bin/python3\n")
+        (venv_bin / "pip").write_text(f"#!{self.root.parent / 'old-checkout' / 'private' / 'venv' / 'bin' / 'python3'}\n")
         (venv_bin / "pip").chmod(0o755)
         result, ran = self.run_build("git", "cmake", "ninja", "python3", "c++", "extract-xiso")
         self.assertEqual((result.returncode, ran), (0, "/x.iso"), result.stderr)
