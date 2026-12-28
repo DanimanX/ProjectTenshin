@@ -88,6 +88,17 @@ class BuildGameShTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual("--extractor" in ran, extractor, ran)
 
+    def test_relocated_venv_is_discarded_before_running(self):
+        venv_bin = self.root / "private" / "venv" / "bin"
+        venv_bin.mkdir(parents=True)
+        (venv_bin / "python3").write_text("#!/bin/sh\nexit 99\n")
+        (venv_bin / "python3").chmod(0o755)
+        (venv_bin / "pip").write_text("#!/home/olduser/ProjectTenshin/private/venv/bin/python3\n")
+        (venv_bin / "pip").chmod(0o755)
+        result, ran = self.run_build("git", "cmake", "ninja", "python3", "c++", "extract-xiso")
+        self.assertEqual((result.returncode, ran), (0, "/x.iso"), result.stderr)
+        self.assertFalse((venv_bin / "pip").exists(), "stale venv from old path must be removed")
+
 
 if __name__ == "__main__":
     unittest.main()

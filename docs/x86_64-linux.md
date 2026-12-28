@@ -13,11 +13,15 @@ x86_64 handhelds (MSI Claw, ROG Ally, Legion Go), desktops and laptops.
 
 ## 1. Runtime prerequisites
 
+- **C / math runtime**: standard `glibc` (including `libm.so.6`).
 - **Vulkan 1.3 driver**: `vulkan-intel` (Mesa ANV) or `vulkan-radeon` (Mesa RADV),
   or the vendor driver.
-- **Vulkan loader**: `vulkan-icd-loader`.
-- **SDL3** (`libSDL3.so.0`, 3.4 or newer).
-- **shaderc** (`libshaderc_shared.so.1` or `libshaderc.so.1`). The presenter
+- **Vulkan loader**: `vulkan-icd-loader` (`libvulkan.so.1`).
+- **SDL3**: `libSDL3.so.0` (**3.4.0 or newer**, e.g. `libSDL3.so.0.4.12` / `0.4.22`).
+  When the system lacks SDL3 3.4+, `./build_game.sh` builds SDL 3.4.12 locally
+  and links it via `$ORIGIN` so the checkout stays relocatable (e.g.
+  `~/Games/ProjectTenshin`).
+- **shaderc**: `libshaderc_shared.so.1` or `libshaderc.so.1`. The presenter
   compiles the runtime's own GLSL to SPIR-V on the first run of each shader and
   caches the result, so shaderc is needed only until that cache is warm.
 

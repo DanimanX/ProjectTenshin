@@ -9,6 +9,13 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Keep build-tree shared-library references (e.g. FetchContent libSDL3.so.0)
+    # relative via $ORIGIN so moving the checkout (e.g. ~/ProjectTenshin ->
+    # ~/Games/ProjectTenshin) does not break launching.
+    set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
+endif()
+
 # Official SDL3 VC or MinGW build for the Windows input host; SDL3.dll is
 # copied beside each target that uses it.
 if(WIN32)

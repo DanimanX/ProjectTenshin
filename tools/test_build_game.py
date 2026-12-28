@@ -448,5 +448,36 @@ class CostumeTests(unittest.TestCase):
             self.assertEqual([call.args[0] for call in download.call_args_list], ["bad", "good", "bad"])
 
 
+class RelocationTests(unittest.TestCase):
+    def test_saved_paths_inside_root_are_stored_relative_and_resolved(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(build_game, "ROOT", Path(folder)):
+            root = Path(folder)
+            play = root / "private" / "play-disc-jp"
+            play.mkdir(parents=True)
+            formatted = build_game.format_saved_path(play)
+            self.assertEqual(formatted, "private/play-disc-jp")
+            (root / "private" / "disc-path.txt").write_text(formatted + "\n", encoding="utf-8")
+            self.assertEqual(build_game.rebuild_disc(), play)
+
+            # An external path stays absolute.
+            outside = Path(folder).parent / "external-disc"
+            self.assertEqual(build_game.format_saved_path(outside), str(outside))
+
+    def test_cache_matches_detects_moved_checkout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            src = root / "recomp-runtime"
+            src.mkdir()
+            cache = root / "CMakeCache.txt"
+            cache.write_text(
+                f"CMAKE_GENERATOR:INTERNAL=Ninja\nCMAKE_HOME_DIRECTORY:INTERNAL={src.resolve().as_posix()}\n",
+                encoding="utf-8")
+            self.assertTrue(build_game.cache_matches(cache, "Ninja", src))
+            self.assertFalse(build_game.cache_matches(cache, "MinGW Makefiles", src))
+            moved = root / "Games" / "ProjectTenshin" / "recomp-runtime"
+            moved.mkdir(parents=True)
+            self.assertFalse(build_game.cache_matches(cache, "Ninja", moved))
+
+
 if __name__ == "__main__":
     unittest.main()

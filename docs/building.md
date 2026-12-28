@@ -91,9 +91,24 @@ each session's log in `private/play-logs`.
 
 ## Linux and SteamOS
 
-Linux renders with Vulkan and compiles shaders at runtime with shaderc, so the
-host needs `libshaderc_shared.so.1` (SteamOS includes it) or, on Debian and
-Ubuntu, `libshaderc.so.1` from the `libshaderc1` package.
+The checkout does not have to live directly under `$HOME`: you can clone,
+extract or move it into any nested directory such as `~/Games/ProjectTenshin`
+(on SteamOS, keep it anywhere under `$HOME` so the distrobox build container can
+see it). Build-tree `libSDL3.so.0` uses `$ORIGIN` relative `RPATH`, and
+`private/disc-path.txt`, `private/venv` and `CMakeCache.txt` adapt automatically
+when the folder is moved.
+
+### Linux runtime dependencies
+
+- **C / math runtime**: standard `glibc` (`libm.so.6`, `libdl.so.2`, `libpthread`).
+- **SDL3**: `libSDL3.so.0` (**3.4.0 or newer**, e.g. `libSDL3.so.0.4.12` / `0.4.22`).
+  If the distribution ships no SDL3 or only 3.2.x, `./build_game.sh` fetches and
+  builds SDL 3.4.12 automatically (`-DRECOMP_FETCH_SDL3=ON`) and links it via
+  `$ORIGIN`.
+- **Vulkan 1.3**: `libvulkan.so.1` plus a hardware ICD (Mesa ANV/RADV/Freedreno
+  or vendor driver).
+- **shaderc**: `libshaderc_shared.so.1` (SteamOS/Arch/Fedora) or `libshaderc.so.1`
+  from `libshaderc1` (Debian/Ubuntu) for runtime GLSL-to-SPIR-V compilation.
 
 Build in an x86-64 or ARM64 Linux distribution with CMake, Ninja, a C++17
 compiler, Git, Python 3.12 or newer with the `venv` module, SDL3's build

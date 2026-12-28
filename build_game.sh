@@ -12,6 +12,15 @@ if [[ "$(uname -s)" == Linux ]]; then
 fi
 PYTHON="python3"
 VENV="${SCRIPT_DIR}/private/venv"
+# Moving the checkout leaves absolute shebangs in private/venv/bin/ pointing at
+# the old location, breaking pip/cmake/ninja. Recreate the venv when relocated.
+if [[ -f "${VENV}/bin/pip" ]]; then
+    venv_shebang=""
+    IFS= read -r venv_shebang < "${VENV}/bin/pip" || true
+    if [[ "${venv_shebang}" == "#!"* && "${venv_shebang}" != "#!${VENV}/"* ]]; then
+        rm -rf "${VENV}"
+    fi
+fi
 # Debian, Ubuntu and Homebrew refuse a global pip install, so the build keeps its own Capstone.
 # Without the venv module the system python3 is used as before.
 if [[ ! -f "${VENV}/bin/python3" ]]; then

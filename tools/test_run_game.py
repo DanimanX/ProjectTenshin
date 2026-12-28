@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from package_test import build_launchers
-from run_game import chosen_version, installed_versions, keyboard_map, main, runner
+from run_game import chosen_version, doaxbv_disc, installed_versions, keyboard_map, main, play_disc, runner
 
 
 class KeyboardMapTests(unittest.TestCase):
@@ -176,3 +176,27 @@ class InstalledVersionTests(unittest.TestCase):
     def test_nothing_built_plays_nothing(self):
         self.assertIsNone(chosen_version())
         self.assertIsNone(chosen_version("USA 3.0"))
+
+    def test_play_disc_survives_relocation_with_stale_absolute_disc_path(self):
+        # Moving ~/ProjectTenshin -> ~/Games/ProjectTenshin leaves an old absolute
+        # path in private/disc-path.txt; an existing play-disc folder still boots.
+        (self.root / "private" / "disc-path.txt").write_text(
+            "/nonexistent/old/location/ProjectTenshin/private/play-disc-jp\n", encoding="utf-8")
+        play = self.root / "private" / "play-disc-jp"
+        play.mkdir(parents=True)
+        self.assertEqual(play_disc({"play_disc": "play-disc-jp"}), play)
+
+    def test_play_disc_and_doaxbv_resolve_relative_saved_paths(self):
+        extracted = self.root / "private" / "imported-disc-jp" / "disc"
+        extracted.mkdir(parents=True)
+        (extracted / "default.xbe").write_bytes(b"xbe")
+        (self.root / "private" / "disc-path.txt").write_text(
+            "private/imported-disc-jp/disc\n", encoding="utf-8")
+        play = play_disc({"play_disc": "play-disc-jp"})
+        self.assertEqual(play, self.root / "private" / "play-disc-jp")
+        self.assertTrue((play / "default.xbe").is_file())
+
+        doaxbv = self.root / "private" / "doaxbv.iso"
+        doaxbv.write_bytes(b"iso")
+        (self.root / "private" / "doaxbv-path.txt").write_text("private/doaxbv.iso\n", encoding="utf-8")
+        self.assertEqual(doaxbv_disc(), doaxbv)

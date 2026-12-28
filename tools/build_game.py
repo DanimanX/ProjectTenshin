@@ -163,13 +163,44 @@ def extracted_disc(imported):
     return disc if disc.is_dir() else imported.with_name(imported.name.replace("imported-disc", "play-disc", 1))
 
 
+def format_saved_path(path):
+    """Store paths inside ROOT relative to ROOT so moving the checkout keeps them valid."""
+    try:
+        return path.resolve().relative_to(ROOT.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def resolve_saved_path(raw):
+    """Resolve a path recorded in private/disc-path.txt; relative paths anchor at ROOT."""
+    path = Path(raw)
+    return path if path.is_absolute() else ROOT / path
+
+
+def cache_matches(cache_path, expected_generator, expected_source_dir):
+    """True when an existing CMakeCache.txt matches both generator and checkout path."""
+    text = cache_path.read_text(errors="replace")
+    if f"CMAKE_GENERATOR:INTERNAL={expected_generator}\n" not in text:
+        return False
+    for line in text.splitlines():
+        if line.startswith("CMAKE_HOME_DIRECTORY:INTERNAL="):
+            recorded = line.split("=", 1)[1].strip()
+            try:
+                return Path(recorded).resolve() == expected_source_dir.resolve()
+            except OSError:
+                return False
+    return False
+
+
 def rebuild_disc():
     """Without a source: the disc the last build used, else an extraction."""
     path_file = ROOT / "private" / "disc-path.txt"
     if path_file.is_file():
-        last = Path(path_file.read_text(encoding="utf-8").splitlines()[0].strip())
-        if last.is_dir():
-            return last
+        lines = path_file.read_text(encoding="utf-8").splitlines()
+        if lines and lines[0].strip():
+            last = resolve_saved_path(lines[0].strip())
+            if last.is_dir():
+                return last
     return next((extracted_disc(i) for i in extractions()
                  if (i / "receipt.json").is_file() and extracted_disc(i).is_dir()), None)
 
@@ -489,7 +520,7 @@ def build(source, movies=True, extractor=None, costumes=True):
     # Visual Studio, then Ninja with w64devkit's GCC.
     generator = ["-G", "MinGW Makefiles" if windows else "Ninja", "-DCMAKE_BUILD_TYPE=Release"]
     cache = build_dir / "CMakeCache.txt"
-    if cache.exists() and f"CMAKE_GENERATOR:INTERNAL={generator[1]}\n" not in cache.read_text(errors="replace"):
+    if cache.exists() and not cache_matches(cache, generator[1], ROOT / "recomp-runtime"):
         shutil.rmtree(build_dir)
     if windows:
         generator += ["-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++"]
@@ -509,7 +540,7 @@ def build(source, movies=True, extractor=None, costumes=True):
     run_logged(["cmake", "--build", build_dir, "--parallel", str(build_jobs()),
                 "--target", *targets], work / "build.log")
     disc = drop_owned_extraction(disc, ROOT / "private" / play)
-    (ROOT / "private" / "disc-path.txt").write_text(str(disc) + "\n", encoding="utf-8")
+    (ROOT / "private" / "disc-path.txt").write_text(format_saved_path(disc) + "\n", encoding="utf-8")
     # What is installed, for the launchers and the play scripts.
     record_install(version["name"], play, xbe.name, build_dir)
     # Earlier builds' generated programs; the build folder now uses this one.

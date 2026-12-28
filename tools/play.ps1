@@ -53,13 +53,14 @@ if (-not (Test-Path $exe)) {
 # A hard-linked view of the extracted disc keeps the game's cache and saves
 # (.recomp-storage) out of the source disc. The first boots fill the cache.
 # The build records the disc it built from; copies cover other drives.
-$pathFile = Join-Path $root 'private\disc-path.txt'
-$source = if (Test-Path $pathFile) { (Get-Content $pathFile -TotalCount 1).Trim() }
-          else { Join-Path $root 'private\imported-disc\disc' }
-$source = (Resolve-Path -LiteralPath $source).Path.TrimEnd('\')
 $disc = Join-Path $root ('private\' + $chosen.play_disc)
 $xbeName = $chosen.xbe
 if (-not (Test-Path $disc)) {
+    $pathFile = Join-Path $root 'private\disc-path.txt'
+    $source = if (Test-Path $pathFile) { (Get-Content $pathFile -TotalCount 1).Trim() }
+              else { Join-Path $root 'private\imported-disc\disc' }
+    if (-not [System.IO.Path]::IsPathRooted($source)) { $source = Join-Path $root $source }
+    $source = (Resolve-Path -LiteralPath $source).Path.TrimEnd('\')
     # Fill a staging folder so an interrupted copy is never taken as complete.
     $staging = "$disc.tmp"
     if (Test-Path $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }

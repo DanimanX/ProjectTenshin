@@ -81,16 +81,22 @@ def chosen_version(name=None):
     return next((each for each in installed if each["version"] == name), installed[-1])
 
 
+def resolve_saved_path(raw):
+    """Resolve a path recorded in private/*-path.txt; relative paths anchor at ROOT."""
+    path = Path(raw)
+    return path if path.is_absolute() else ROOT / path
+
+
 def play_disc(version):
     """A hard-linked view of the extracted disc keeps the game's cache and saves
     (.recomp-storage) out of the source disc. The first boots fill the cache."""
-    path_file = ROOT / "private" / "disc-path.txt"
-    source = (Path(path_file.read_text(encoding="utf-8").splitlines()[0].strip())
-              if path_file.is_file() else ROOT / "private" / "imported-disc" / "disc")
-    source = source.resolve(strict=True)
     disc = ROOT / "private" / version["play_disc"]
     if disc.exists():
         return disc
+    path_file = ROOT / "private" / "disc-path.txt"
+    source = (resolve_saved_path(path_file.read_text(encoding="utf-8").splitlines()[0].strip())
+              if path_file.is_file() else ROOT / "private" / "imported-disc" / "disc")
+    source = source.resolve(strict=True)
     # Fill a staging folder so an interrupted copy is never taken as complete.
     staging = disc.with_name(disc.name + ".tmp")
     if staging.exists():
@@ -121,8 +127,10 @@ def doaxbv_disc():
     path_file = ROOT / "private" / "doaxbv-path.txt"
     if path_file.is_file():
         lines = path_file.read_text(encoding="utf-8").splitlines()
-        if lines and Path(lines[0].strip()).exists():
-            return Path(lines[0].strip())
+        if lines:
+            saved = resolve_saved_path(lines[0].strip())
+            if saved.exists():
+                return saved
     for image in sorted((ROOT / "private").glob("*.iso")):
         name = image.name.lower()
         if "xtreme" in name or "doax" in name or "beach" in name:

@@ -155,6 +155,7 @@ static class Game
         string disc = Private(folder);
         if (Directory.Exists(disc)) return disc;
         string source = FirstLine(Private("disc-path.txt")) ?? Private(@"imported-disc\disc");
+        if (!Path.IsPathRooted(source)) source = Path.Combine(Root, source);
         // Keep one trailing separator so a drive root (a mounted disc) stays D:\ rather than D:.
         source = Path.GetFullPath(source).TrimEnd('\\') + "\\";
         if (!Directory.Exists(source)) throw new IOException("The extracted disc is missing: " + source + ". Build the game again.");
