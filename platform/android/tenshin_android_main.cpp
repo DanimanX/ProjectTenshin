@@ -38,6 +38,7 @@
 
 #if defined(TENSHIN_ANDROID_HAS_RUNNER) || defined(TENSHIN_ANDROID_HAS_AOT)
 #define TENSHIN_ANDROID_BOOT_GAME 1
+#include "xbe_parser.h"
 extern "C" int recomp_runner_main(int argc, char **argv);
 extern "C" void recomp_d3d_presenter_set_android_window(SDL_Window *win);
 #else
@@ -136,6 +137,101 @@ std::string callPickDiscFolderBlockingJni() {
 #else
     return {};
 #endif
+}
+
+std::string callShowDiscMismatchAndRepickJni(const std::string &title, const std::string &message) {
+#ifdef __ANDROID__
+    JNIEnv *env = static_cast<JNIEnv *>(SDL_GetAndroidJNIEnv());
+    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (!env || !activity) return {};
+    jclass cls = env->GetObjectClass(activity);
+    jmethodID mid = cls
+        ? env->GetMethodID(cls, "showDiscMismatchAndRepick",
+                           "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;")
+        : nullptr;
+    std::string result;
+    if (mid) {
+        jstring jtitle = env->NewStringUTF(title.c_str());
+        jstring jmsg = env->NewStringUTF(message.c_str());
+        jstring jres = static_cast<jstring>(env->CallObjectMethod(activity, mid, jtitle, jmsg));
+        if (jtitle) env->DeleteLocalRef(jtitle);
+        if (jmsg) env->DeleteLocalRef(jmsg);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        } else if (jres) {
+            const char *utf = env->GetStringUTFChars(jres, nullptr);
+            if (utf) {
+                result = utf;
+                env->ReleaseStringUTFChars(jres, utf);
+            }
+            env->DeleteLocalRef(jres);
+        }
+    }
+    if (cls) env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+    return result;
+#else
+    (void)title;
+    (void)message;
+    return {};
+#endif
+}
+
+std::string describeKnownDoa3Hash(const std::string &sha256, const doaxbv::XbeCertificate &cert) {
+    if (sha256 == "e523dd15d0765899a43a1824c023e0219d129e9a8b41e8213e4e645755d2bfa3") {
+        return "Dead or Alive 3 (USA 3.0)";
+    }
+    if (sha256 == "469cb086048020d04fbc45b05fd5c470b479f06013d77d736c0ea11df5de85df") {
+        return "Dead or Alive 3 (Japan 3.1)";
+    }
+    if (sha256 == "2d1b63b072fdefcd97174afeb28a111ce9443633f3f2a12122a8dea3fca037ab") {
+        return "Dead or Alive 3 (Europe 3.2)";
+    }
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "%s (region %X, ver %u)",
+                  cert.title.empty() ? "Unknown Xbox XBE" : cert.title.c_str(),
+                  cert.gameRegion, cert.version);
+    return std::string(buf);
+}
+
+bool validateDiscMatchesAotBuild(const std::string &xbe_path,
+                                 std::string &out_title,
+                                 std::string &out_message) {
+#if defined(RECOMP_DOA3_EUR_BINDINGS)
+    constexpr const char *kExpectedSha =
+        "2d1b63b072fdefcd97174afeb28a111ce9443633f3f2a12122a8dea3fca037ab";
+    constexpr const char *kExpectedName = "Dead or Alive 3 (Europe 3.2)";
+#elif defined(RECOMP_DOA3_JP_BINDINGS)
+    constexpr const char *kExpectedSha =
+        "469cb086048020d04fbc45b05fd5c470b479f06013d77d736c0ea11df5de85df";
+    constexpr const char *kExpectedName = "Dead or Alive 3 (Japan 3.1)";
+#else
+    constexpr const char *kExpectedSha =
+        "e523dd15d0765899a43a1824c023e0219d129e9a8b41e8213e4e645755d2bfa3";
+    constexpr const char *kExpectedName = "Dead or Alive 3 (USA 3.0)";
+#endif
+    doaxbv::XbeParser parser;
+    doaxbv::XbeParseResult parsed = parser.parse(xbe_path.c_str());
+    if (!parsed.ok()) {
+        out_title = "Invalid Dead or Alive 3 Disc";
+        out_message = "The imported default.xbe could not be parsed:\n"
+                    + (parsed.errors.empty() ? std::string("corrupt or unreadable XBE") : parsed.errors.front())
+                    + "\n\nSelect a valid " + kExpectedName + " ISO or extracted disc folder.";
+        return false;
+    }
+    if (parsed.metadata.fileSha256 == kExpectedSha) {
+        return true;
+    }
+    const std::string got_name = describeKnownDoa3Hash(
+        parsed.metadata.fileSha256, parsed.metadata.certificate);
+    const std::string short_sha = parsed.metadata.fileSha256.substr(0, 12);
+    out_title = "Wrong DOA3 Disc Region";
+    out_message = std::string("This APK was built for:\n  ") + kExpectedName
+                + "\n\nYour imported disc is:\n  " + got_name + " (sha256 " + short_sha + ")"
+                + "\n\nStatic recompilation APKs require the matching disc region. "
+                  "Tap 'Choose Matching ISO' to import " + kExpectedName
+                + ", or rebuild the APK using your own disc.";
+    return false;
 }
 #else
 // Non-blocking SAF picker helpers so SDLThread keeps pumping Android lifecycle events
@@ -262,8 +358,17 @@ bool jsonReadValue(const std::string &text, const char *key, std::string &out) {
     return true;
 }
 
-AndroidSettings loadSettings(const std::string &path) {
+AndroidSettings loadSettings(const std::string &path,
+                             const projecttenshin::vulkan::FreedrenoInfo &hw) {
     AndroidSettings s;
+    // Budget/mid-range MediaTek/Mali GPUs (e.g. Mali-G57 MC2) and <=4 GB RAM
+    // devices default to 1x (480p native) for 4x lower fillrate/VRAM pressure;
+    // users can still switch to 2x in Settings or the In-Game Menu.
+    if (hw.is_mali || hw.is_mediatek || hw.is_low_ram) {
+        s.scale = 1;
+        s.msaa = 1;
+        s.simple_water = true;
+    }
     std::ifstream in(path);
     if (!in) return s;
     const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
@@ -312,7 +417,9 @@ void applyRuntimeEnv(const AndroidSettings &s, const std::string &spirv_dir, con
 struct VulkanProbeReport {
     bool gpu_ok = false;
     std::string driver = "unavailable";
+    std::string gpu_name = "unknown";
     bool spirv = false;
+    bool depth_clamp = true;
     bool bgra8 = false;
     bool bc1 = false;
     bool bc2 = false;
@@ -329,14 +436,35 @@ struct VulkanProbeReport {
 
 VulkanProbeReport runVulkanProbe() {
     VulkanProbeReport rep;
-    SDL_GPUDevice *device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, "vulkan");
+    auto create_probe_dev = [](bool require_depth_clamp, const char *name) -> SDL_GPUDevice * {
+        SDL_PropertiesID props = SDL_CreateProperties();
+        if (!props) return nullptr;
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN, false);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN, false);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, require_depth_clamp);
+        if (name) SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, name);
+        SDL_GPUDevice *dev = SDL_CreateGPUDeviceWithProperties(props);
+        SDL_DestroyProperties(props);
+        return dev;
+    };
+    SDL_GPUDevice *device = create_probe_dev(true, "vulkan");
     if (!device) {
-        device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, nullptr);
+        rep.depth_clamp = false;
+        device = create_probe_dev(false, "vulkan");
+    }
+    if (!device) {
+        device = create_probe_dev(false, nullptr);
     }
     if (device) {
         rep.gpu_ok = true;
         const char *drv = SDL_GetGPUDeviceDriver(device);
         rep.driver = drv ? drv : "unknown";
+        if (SDL_PropertiesID dp = SDL_GetGPUDeviceProperties(device)) {
+            const char *gn = SDL_GetStringProperty(dp, SDL_PROP_GPU_DEVICE_NAME_STRING, "unknown");
+            rep.gpu_name = gn ? gn : "unknown";
+        }
         rep.spirv = (SDL_GetGPUShaderFormats(device) & SDL_GPU_SHADERFORMAT_SPIRV) != 0;
         rep.bgra8 = SDL_GPUTextureSupportsFormat(device, SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM,
             SDL_GPU_TEXTURETYPE_2D, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
@@ -447,12 +575,19 @@ int main(int argc, char **argv) {
                         disc_dir.c_str(), log_path.c_str());
 #endif
 
-    AndroidSettings settings = loadSettings(settings_path);
+    const auto hw = projecttenshin::vulkan::probe_freedreno_environment();
+    AndroidSettings settings = loadSettings(settings_path, hw);
     applyRuntimeEnv(settings, spirv_dir, tmp_dir);
+    std::fprintf(stderr,
+                 "[ProjectTenshin] Android SoC=%s snapdragon=%d mediatek=%d mali=%d ram=%lluMB low_ram=%d scale=%dx simple_water=%d\n",
+                 hw.soc_model.empty() ? "unknown" : hw.soc_model.c_str(),
+                 hw.is_snapdragon ? 1 : 0, hw.is_mediatek ? 1 : 0, hw.is_mali ? 1 : 0,
+                 static_cast<unsigned long long>(hw.total_ram_mb), hw.is_low_ram ? 1 : 0,
+                 settings.scale, settings.simple_water ? 1 : 0);
 
 #ifdef TENSHIN_ANDROID_BOOT_GAME
-    // Ensure the user's legal DOA3 disc folder is imported BEFORE creating the
-    // Vulkan swapchain, then boot Dead or Alive 3++ (AOT or Unicorn x86-32 TCG JIT).
+    // Ensure the user's legal DOA3 disc folder is imported AND matches this AOT
+    // build's region BEFORE creating the Vulkan swapchain, then boot Dead or Alive 3++.
     std::string xbe = findImportedXbe(disc_dir);
     if (xbe.empty()) {
         std::string picked = callPickDiscFolderBlockingJni();
@@ -460,6 +595,24 @@ int main(int argc, char **argv) {
             xbe = findImportedXbe(disc_dir);
             if (xbe.empty()) xbe = picked;
         }
+    }
+    while (!xbe.empty()) {
+        std::string mismatch_title, mismatch_msg;
+        if (validateDiscMatchesAotBuild(xbe, mismatch_title, mismatch_msg)) {
+            break;
+        }
+        std::fprintf(stderr, "[ProjectTenshin] %s: %s\n", mismatch_title.c_str(), mismatch_msg.c_str());
+        std::fflush(stderr);
+#ifdef __ANDROID__
+        __android_log_print(ANDROID_LOG_ERROR, "ProjectTenshin", "%s: %s",
+                            mismatch_title.c_str(), mismatch_msg.c_str());
+#endif
+        std::string picked = callShowDiscMismatchAndRepickJni(mismatch_title, mismatch_msg);
+        if (picked.empty()) {
+            return 0;
+        }
+        xbe = findImportedXbe(disc_dir);
+        if (xbe.empty()) xbe = picked;
     }
     if (xbe.empty()) {
 #ifdef __ANDROID__
@@ -487,7 +640,8 @@ int main(int argc, char **argv) {
         }
     }
 #endif
-    projecttenshin::host::pin_guest_thread_performance_cluster();
+    // Note: runner.cpp initializes audio across all online cores first, then pins
+    // the guest thread to the perf/big cluster when PROJECTTENSHIN_PIN_PERF=1.
     std::vector<std::string> owned = {"doa3_android", "--xbe", xbe};
     std::vector<char *> cargv;
     for (auto &a : owned) cargv.push_back(a.data());
@@ -741,12 +895,15 @@ int main(int argc, char **argv) {
 
         if (tab == TAB_DIAG) {
             fillRect(ren, {16, 68, kCanvasW - 32, 268}, kBar, 215);
-            drawText(ren, 28, 80, "ANDROID SNAPDRAGON / VULKAN HARDWARE PROBE", kGold);
+            drawText(ren, 28, 80, "ANDROID MOBILE VULKAN HARDWARE PROBE (SNAPDRAGON / MEDIATEK / MALI)", kGold);
 
             char line[160];
-            std::snprintf(line, sizeof(line), "SoC: %s  (Snapdragon=%s)",
+            std::snprintf(line, sizeof(line), "SoC: %s  (Snapdragon=%s  MediaTek=%s  Mali=%s  RAM=%lluMB)",
                           fd.soc_model.empty() ? "unknown" : fd.soc_model.c_str(),
-                          fd.is_snapdragon ? "YES" : "NO");
+                          fd.is_snapdragon ? "YES" : "NO",
+                          fd.is_mediatek ? "YES" : "NO",
+                          (fd.is_mali || projecttenshin::vulkan::is_mali_gpu_name(vk.gpu_name.c_str())) ? "YES" : "NO",
+                          static_cast<unsigned long long>(fd.total_ram_mb));
             drawText(ren, 28, 102, line, kWhite);
 
             std::snprintf(line, sizeof(line), "CPU Cores: %zu online  heterogeneous=%s  (prime=%zu perf=%zu silver=%zu)",
@@ -754,16 +911,19 @@ int main(int argc, char **argv) {
                           topo.prime_cores.size(), topo.gold_cores.size(), topo.silver_cores.size());
             drawText(ren, 28, 118, line, kWhite);
 
-            std::snprintf(line, sizeof(line), "SDL3 GPU: %s  driver=%s  SPIR-V=%s",
-                          vk.gpu_ok ? "READY" : "FAILED", vk.driver.c_str(), vk.spirv ? "YES" : "NO");
+            std::snprintf(line, sizeof(line), "GPU: %s  driver=%s  SPIR-V=%s  depthClamp=%s",
+                          vk.gpu_name.c_str(), vk.driver.c_str(),
+                          vk.spirv ? "YES" : "NO", vk.depth_clamp ? "YES" : "SW-CLIP");
             drawText(ren, 28, 138, line, vk.gpu_ok ? kLime : kRed);
 
-            std::snprintf(line, sizeof(line), "Textures: BGRA8=%s  DXT1/BC1=%s  DXT3/BC2=%s  DXT5/BC3=%s  A8=%s",
-                          vk.bgra8 ? "OK" : "NO", vk.bc1 ? "OK" : "NO",
-                          vk.bc2 ? "OK" : "NO", vk.bc3 ? "OK" : "NO", vk.a8 ? "OK" : "NO");
+            std::snprintf(line, sizeof(line), "Textures: BGRA8=%s  BC1/2/3=%s/%s/%s (%s)  A8=%s",
+                          vk.bgra8 ? "OK" : "NO",
+                          vk.bc1 ? "HW" : "SW", vk.bc2 ? "HW" : "SW", vk.bc3 ? "HW" : "SW",
+                          (vk.bc1 && vk.bc2 && vk.bc3) ? "HW" : "SW-DXT",
+                          vk.a8 ? "OK" : "EXP");
             drawText(ren, 28, 158, line, kCyan);
 
-            std::snprintf(line, sizeof(line), "Depth:    D24S8(Adreno UBWC)=%s  D32S8=%s  D32F=%s",
+            std::snprintf(line, sizeof(line), "Depth:    D24S8(Mobile)=%s  D32S8=%s  D32F=%s",
                           vk.d24s8 ? "OK" : "NO", vk.d32s8 ? "OK" : "NO", vk.d32f ? "OK" : "NO");
             drawText(ren, 28, 174, line, kCyan);
 
@@ -802,8 +962,8 @@ int main(int argc, char **argv) {
         } else if (tab == TAB_SETTINGS) {
             fillRect(ren, {16, 68, kCanvasW - 32, 268}, kBar, 215);
             const char *labels[8] = {
-                "INTERNAL SCALE", "HARDWARE MSAA", "ASPECT RATIO", "ADRENO DEPTH FORMAT",
-                "SIMPLE WATER (ADRENO 6XX)", "MASTER VOLUME", "ON-SCREEN TOUCH PAD", "PIN PRIME/GOLD CORES"
+                "INTERNAL SCALE", "HARDWARE MSAA", "ASPECT RATIO", "MOBILE DEPTH FORMAT",
+                "SIMPLE WATER (MOBILE GPU)", "MASTER VOLUME", "ON-SCREEN TOUCH PAD", "PIN BIG/PRIME CORES"
             };
             std::string vals[8] = {
                 std::to_string(settings.scale) + "X (" + std::to_string(settings.scale * 480) + "P)",

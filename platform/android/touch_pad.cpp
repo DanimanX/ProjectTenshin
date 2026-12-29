@@ -445,7 +445,7 @@ void save_menu_settings()
         << "  \"scale\": " << g_menu_cfg.scale << ",\n"
         << "  \"msaa\": " << g_menu_cfg.msaa << ",\n"
         << "  \"screen\": \"" << g_menu_cfg.screen << "\",\n"
-        << "  \"depth\": \"d24s8\",\n"
+        << "  \"depth\": \"auto\",\n"
         << "  \"simple_water\": " << (g_menu_cfg.simple_water ? "true" : "false") << ",\n"
         << "  \"volume\": " << g_menu_cfg.volume << ",\n"
         << "  \"pin_perf\": true,\n"
@@ -747,7 +747,7 @@ extern "C" void recomp_android_touch_draw_imgui(float width, float height)
         "Touch Controls",
         "Resolution Scale",
         "Aspect Ratio",
-        "Adreno Simple Water",
+        "Simple Water (Mobile)",
         "Audio Volume",
         "Quit Game"
     };

@@ -218,10 +218,11 @@ inline bool unpin_current_thread_all_online() {
     return set_current_thread_cpus(read_online_cpus());
 }
 
-// Pin the guest execution thread to the fastest cluster (Snapdragon Prime/Gold,
+// Pin a latency-critical thread (guest or async Vulkan render thread) to the
+// fastest cluster (Snapdragon Prime/Gold, MediaTek Dimensity/Helio big cores,
 // or an x86_64 part's P-cores); only when heterogeneous clusters are detected.
 // Never fails fatally.
-inline bool pin_guest_thread_performance_cluster() {
+inline bool pin_thread_performance_cluster(const char *role_name = "guest") {
     const char *env = std::getenv("PROJECTTENSHIN_PIN_PERF");
     if (env && std::strcmp(env, "0") == 0) {
         return false;
@@ -235,15 +236,27 @@ inline bool pin_guest_thread_performance_cluster() {
     const bool ok = set_current_thread_cpus(target);
 #if defined(__ANDROID__)
     // Raise scheduling priority on Android (equivalent to THREAD_PRIORITY_URGENT_DISPLAY)
-    // so HyperOS / ColorOS governors keep the guest/render thread on high-clock cores.
+    // so HyperOS / ColorOS / One UI / MediaTek governors keep hot threads on big cores.
     ::setpriority(PRIO_PROCESS, 0, -8);
 #endif
     if (ok) {
-        std::fprintf(stderr,
-            "[ProjectTenshin] heterogeneous CPU detected (%zu online cores: %zu prime, %zu perf, %zu silver) -> guest pinned to perf cluster\n",
-            topo.cores.size(), topo.prime_cores.size(), target.size(), topo.silver_cores.size());
+        const char *role = (role_name && role_name[0] != '\0') ? role_name : "guest";
+        if (topo.prime_cores.size() == target.size()) {
+            // Dual-cluster big.LITTLE SoC (e.g. MediaTek Dimensity 700 / Helio G99: 2 big + 6 little).
+            std::fprintf(stderr,
+                "[ProjectTenshin] heterogeneous CPU detected (%zu online cores: %zu big, %zu little) -> %s pinned to big cluster\n",
+                topo.cores.size(), target.size(), topo.silver_cores.size(), role);
+        } else {
+            std::fprintf(stderr,
+                "[ProjectTenshin] heterogeneous CPU detected (%zu online cores: %zu prime, %zu perf, %zu silver) -> %s pinned to perf cluster\n",
+                topo.cores.size(), topo.prime_cores.size(), target.size(), topo.silver_cores.size(), role);
+        }
     }
     return ok;
+}
+
+inline bool pin_guest_thread_performance_cluster() {
+    return pin_thread_performance_cluster("guest");
 }
 
 inline void set_current_thread_name(const char *name) {

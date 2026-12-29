@@ -34,12 +34,24 @@ struct SdlVoice {
     uint64_t bytes_submitted;
 };
 
-std::mutex audio_mutex;
+std::mutex &audioMutex()
+{
+    // Immortal mutex: prevents Bionic FORTIFY "pthread_mutex_lock called on a
+    // destroyed mutex" aborts if audio/atexit callbacks race with __cxa_finalize.
+    static auto *m = new std::mutex();
+    return *m;
+}
+
+std::vector<uint8_t> &silenceBuffer()
+{
+    static auto *buf = new std::vector<uint8_t>();
+    return *buf;
+}
+
 SDL_AudioDeviceID audio_device;
 SdlVoice voices[kVoiceCount];
 bool reported_nonzero[kVoiceCount];
 bool attempted, summary_printed;
-std::vector<uint8_t> silence_buffer;
 
 unsigned long long submitted_buffers, submitted_bytes, nonzero_buffers;
 unsigned long long dropped_buffers, underruns, voice_resets;
@@ -105,7 +117,7 @@ extern "C" int recomp_audio_output_enabled(void)
 
 extern "C" void recomp_audio_output_initialize(void)
 {
-    std::lock_guard<std::mutex> lock(audio_mutex);
+    std::lock_guard<std::mutex> lock(audioMutex());
     if (attempted) return;
     attempted = true;
 
@@ -165,7 +177,7 @@ extern "C" void recomp_audio_output_initialize(void)
 
 extern "C" void recomp_audio_output_shutdown(void)
 {
-    std::lock_guard<std::mutex> lock(audio_mutex);
+    std::lock_guard<std::mutex> lock(audioMutex());
     if (summary_printed) return;
     for (auto &voice : voices) destroyVoice(voice);
     if (audio_device != 0) {
@@ -189,14 +201,14 @@ extern "C" void recomp_audio_output_shutdown(void)
 
 extern "C" void recomp_audio_output_test_reset(void)
 {
-    std::lock_guard<std::mutex> lock(audio_mutex);
+    std::lock_guard<std::mutex> lock(audioMutex());
     attempted = false;
     summary_printed = false;
 }
 
 extern "C" void recomp_audio_output_reset_voice(uint32_t slot)
 {
-    std::lock_guard<std::mutex> lock(audio_mutex);
+    std::lock_guard<std::mutex> lock(audioMutex());
     if (slot < kVoiceCount && voices[slot].stream) {
         ++voice_resets;
         destroyVoice(voices[slot]);
@@ -223,7 +235,7 @@ extern "C" void recomp_audio_output_submit(
         return;
     }
 
-    std::lock_guard<std::mutex> lock(audio_mutex);
+    std::lock_guard<std::mutex> lock(audioMutex());
     SdlVoice &voice = voices[slot];
     if (voice.stream && (voice.sample_rate != sample_rate ||
         voice.channels != channels || voice.bits_per_sample != bits_per_sample)) {
@@ -275,9 +287,10 @@ extern "C" void recomp_audio_output_submit(
         static_cast<float>(queued / block_align) * 1000.0f / sample_rate : 0.0f;
     if (starved) {
         const uint32_t preroll = sample_rate * kPrerollMs / 1000 * block_align;
-        if (silence_buffer.size() < preroll) silence_buffer.resize(preroll);
-        std::memset(silence_buffer.data(), silence, preroll);
-        if (!putData(voice, slot, silence_buffer.data(), preroll)) return;
+        auto &sbuf = silenceBuffer();
+        if (sbuf.size() < preroll) sbuf.resize(preroll);
+        std::memset(sbuf.data(), silence, preroll);
+        if (!putData(voice, slot, sbuf.data(), preroll)) return;
         queued_ms = static_cast<float>(kPrerollMs);
         voice.level_ms = queued_ms;
     }

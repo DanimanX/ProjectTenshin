@@ -5,6 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __ANDROID__
+#include <unistd.h>
+#endif
 
 enum {
     MAX_STOP_ID = 160,
@@ -122,6 +125,14 @@ void recomp_stop(int fallback_code, const char *stop_id_format, ...)
         " event=runtime-stop kind=%s fallback_code=%d exit_code=%d\n",
         stop_id, have_expectation ? expected_stop : "-", result,
         kernel_calls, kind, fallback_code, code);
-    fflush(stderr);
+    fflush(NULL);
+#ifdef __ANDROID__
+    /* On Android, SDL_main runs on SDLThread while ART/Binder/AAudio/SurfaceFlinger
+       threads remain live; calling exit() invokes __cxa_finalize and destroys static
+       mutexes underneath those threads (Bionic FORTIFY SIGABRT). Flush stdio and
+       terminate cleanly with _exit(). */
+    _exit(code);
+#else
     exit(code);
+#endif
 }

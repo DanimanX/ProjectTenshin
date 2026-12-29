@@ -144,6 +144,53 @@ public class ProjectTenshinActivity extends SDLActivity {
         return discResult != null ? discResult : "";
     }
 
+    // Blocking alert shown before Vulkan startup if the imported default.xbe
+    // does not match the DOA3 region compiled into this AOT APK (e.g. Japan 3.1
+    // disc imported into a USA 3.0 APK). Lets the user replace the disc or exit.
+    public String showDiscMismatchAndRepick(final String title, final String message) {
+        discResult = "";
+        discMessage = "";
+        pickState.set(PICK_BUSY);
+        discLatch = new CountDownLatch(1);
+        runOnUiThread(() -> new AlertDialog.Builder(this)
+            .setTitle(title != null && !title.isEmpty() ? title : "Incompatible DOA3 Disc Region")
+            .setMessage(message != null ? message : "The imported Dead or Alive 3 disc does not match this build.")
+            .setCancelable(false)
+            .setPositiveButton("Choose Matching ISO", (d, w) -> {
+                clearDiscDir(getDiscDir());
+                launchIsoPicker();
+            })
+            .setNeutralButton("Choose Folder", (d, w) -> {
+                clearDiscDir(getDiscDir());
+                launchFolderPicker();
+            })
+            .setNegativeButton("Exit", (d, w) -> {
+                finishDiscPick("", "Incompatible disc region.", false);
+                finish();
+            })
+            .show());
+        try {
+            discLatch.await();
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+        pickState.set(PICK_IDLE);
+        return discResult != null ? discResult : "";
+    }
+
+    private static void clearDiscDir(File dir) {
+        if (dir == null || !dir.isDirectory()) return;
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File child : children) {
+            if (child.isDirectory()) {
+                clearDiscDir(child);
+            }
+            //noinspection ResultOfMethodCallIgnored
+            child.delete();
+        }
+    }
+
     private void showDiscPrompt(String title, String message) {
         new AlertDialog.Builder(this)
             .setTitle(title)

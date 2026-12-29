@@ -5,11 +5,12 @@
 #include "screenshot.h"
 #include "d3d_draw_model.h"
 #include "d3d_dxt_decode.h"
+#include "d3d_sdl_gpu_compat.h"
 #include "d3d_texture_model.h"
 #include "d3d_vertex_program.h"
 #include "widescreen.h"
 #include "../platform/linux/vulkan_freedreno.h"
-#ifdef __ANDROID__
+#ifdef __linux__
 #include "../platform/linux/thread_affinity.h"
 #endif
 
@@ -194,6 +195,7 @@ struct TextureEntry {
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t mip_levels = 0;
+    uint32_t gpu_bytes = 0;
     uint8_t palette[kPaletteBytes]{};
     uint64_t fingerprint = 0;
     uint64_t last_verified_present = UINT64_MAX;
@@ -213,139 +215,6 @@ struct DepthTargetEntry {
     uint64_t bytes = 0;      // charged to the offscreen budget
     bool host_main = false;  // created at the scaled/MSAA main target size
 };
-
-SDL_GPUBlendFactor hostBlendFactor(RecompD3dBlendFactor factor, bool alpha_channel)
-{
-    switch (factor) {
-    case RECOMP_D3D_BLEND_ZERO: return SDL_GPU_BLENDFACTOR_ZERO;
-    case RECOMP_D3D_BLEND_ONE: return SDL_GPU_BLENDFACTOR_ONE;
-    case RECOMP_D3D_BLEND_SRC_COLOR:
-        return alpha_channel ? SDL_GPU_BLENDFACTOR_SRC_ALPHA : SDL_GPU_BLENDFACTOR_SRC_COLOR;
-    case RECOMP_D3D_BLEND_INV_SRC_COLOR:
-        return alpha_channel ? SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA : SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR;
-    case RECOMP_D3D_BLEND_SRC_ALPHA: return SDL_GPU_BLENDFACTOR_SRC_ALPHA;
-    case RECOMP_D3D_BLEND_INV_SRC_ALPHA: return SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
-    case RECOMP_D3D_BLEND_DST_ALPHA: return SDL_GPU_BLENDFACTOR_DST_ALPHA;
-    case RECOMP_D3D_BLEND_INV_DST_ALPHA: return SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_ALPHA;
-    case RECOMP_D3D_BLEND_DST_COLOR:
-        return alpha_channel ? SDL_GPU_BLENDFACTOR_DST_ALPHA : SDL_GPU_BLENDFACTOR_DST_COLOR;
-    case RECOMP_D3D_BLEND_INV_DST_COLOR:
-        return alpha_channel ? SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_ALPHA : SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_COLOR;
-    case RECOMP_D3D_BLEND_SRC_ALPHA_SATURATE: return SDL_GPU_BLENDFACTOR_SRC_ALPHA_SATURATE;
-    case RECOMP_D3D_BLEND_CONSTANT_COLOR:
-    case RECOMP_D3D_BLEND_CONSTANT_ALPHA: return SDL_GPU_BLENDFACTOR_CONSTANT_COLOR;
-    case RECOMP_D3D_BLEND_INV_CONSTANT_COLOR:
-    case RECOMP_D3D_BLEND_INV_CONSTANT_ALPHA: return SDL_GPU_BLENDFACTOR_ONE_MINUS_CONSTANT_COLOR;
-    default: return SDL_GPU_BLENDFACTOR_ONE;
-    }
-}
-
-SDL_GPUBlendOp hostBlendOp(RecompD3dBlendOp op)
-{
-    switch (op) {
-    case RECOMP_D3D_BLEND_OP_MIN: return SDL_GPU_BLENDOP_MIN;
-    case RECOMP_D3D_BLEND_OP_MAX: return SDL_GPU_BLENDOP_MAX;
-    case RECOMP_D3D_BLEND_OP_SUBTRACT: return SDL_GPU_BLENDOP_SUBTRACT;
-    case RECOMP_D3D_BLEND_OP_REVERSE_SUBTRACT: return SDL_GPU_BLENDOP_REVERSE_SUBTRACT;
-    case RECOMP_D3D_BLEND_OP_ADD:
-    default: return SDL_GPU_BLENDOP_ADD;
-    }
-}
-
-SDL_GPUCompareOp hostCompareOp(RecompD3dCompareFunc func)
-{
-    switch (func) {
-    case RECOMP_D3D_COMPARE_NEVER: return SDL_GPU_COMPAREOP_NEVER;
-    case RECOMP_D3D_COMPARE_LESS: return SDL_GPU_COMPAREOP_LESS;
-    case RECOMP_D3D_COMPARE_EQUAL: return SDL_GPU_COMPAREOP_EQUAL;
-    case RECOMP_D3D_COMPARE_LESS_EQUAL: return SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
-    case RECOMP_D3D_COMPARE_GREATER: return SDL_GPU_COMPAREOP_GREATER;
-    case RECOMP_D3D_COMPARE_NOT_EQUAL: return SDL_GPU_COMPAREOP_NOT_EQUAL;
-    case RECOMP_D3D_COMPARE_GREATER_EQUAL: return SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;
-    case RECOMP_D3D_COMPARE_ALWAYS: return SDL_GPU_COMPAREOP_ALWAYS;
-    default: return SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
-    }
-}
-
-SDL_GPUStencilOp hostStencilOp(RecompD3dStencilOp op)
-{
-    switch (op) {
-    case RECOMP_D3D_STENCIL_KEEP: return SDL_GPU_STENCILOP_KEEP;
-    case RECOMP_D3D_STENCIL_ZERO: return SDL_GPU_STENCILOP_ZERO;
-    case RECOMP_D3D_STENCIL_REPLACE: return SDL_GPU_STENCILOP_REPLACE;
-    case RECOMP_D3D_STENCIL_INCRSAT: return SDL_GPU_STENCILOP_INCREMENT_AND_CLAMP;
-    case RECOMP_D3D_STENCIL_DECRSAT: return SDL_GPU_STENCILOP_DECREMENT_AND_CLAMP;
-    case RECOMP_D3D_STENCIL_INVERT: return SDL_GPU_STENCILOP_INVERT;
-    case RECOMP_D3D_STENCIL_INCRWRAP: return SDL_GPU_STENCILOP_INCREMENT_AND_WRAP;
-    case RECOMP_D3D_STENCIL_DECRWRAP: return SDL_GPU_STENCILOP_DECREMENT_AND_WRAP;
-    default: return SDL_GPU_STENCILOP_KEEP;
-    }
-}
-
-SDL_GPUSamplerAddressMode hostAddressMode(uint32_t mode)
-{
-    switch (mode) {
-    case 1: return SDL_GPU_SAMPLERADDRESSMODE_REPEAT;          // WRAP
-    case 2: return SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT; // MIRROR
-    case 3: return SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;    // CLAMP
-    case 4: return SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;    // BORDER: SDL_GPU has no border color
-    case 5: return SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;    // CLAMPTOEDGE
-    default: return SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
-    }
-}
-
-uint64_t textureFingerprint(const void *bytes, uint32_t count)
-{
-    const auto *data = static_cast<const uint8_t *>(bytes);
-    uint64_t hash = 0xcbf29ce484222325ull ^ count;
-    if (count < 8u) {
-        for (uint32_t i = 0u; i < count; ++i) hash = (hash ^ data[i]) * 0x100000001b3ull;
-        return hash;
-    }
-#ifdef __ANDROID__
-    constexpr uint32_t kSamples = 32u;
-#else
-    constexpr uint32_t kSamples = 128u;
-#endif
-    for (uint32_t i = 0u; i < kSamples; ++i) {
-        uint64_t word;
-        std::memcpy(&word, data + static_cast<uint64_t>(count - 8u) * i / (kSamples - 1u), 8u);
-        hash = (hash ^ word) * 0x100000001b3ull;
-    }
-    return hash;
-}
-
-// Vertex programs key shaders and pipelines, so every token counts; the
-// sampled texture fingerprint would let two programs share one shader.
-uint64_t programHash(const uint32_t (*tokens)[4], uint32_t count)
-{
-    uint64_t hash = 0xcbf29ce484222325ull ^ count;
-    const auto *words = reinterpret_cast<const uint64_t *>(tokens);
-    const uint32_t word_count = count * 2u;
-    for (uint32_t i = 0u; i < word_count; ++i) {
-        hash = (hash ^ words[i]) * 0x100000001b3ull;
-    }
-    return hash;
-}
-
-SDL_GPUTextureFormat hostTextureFormat(uint32_t format_byte)
-{
-    switch (format_byte) {
-    case RECOMP_D3D_TEXTURE_FORMAT_DXT1: return SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM;
-    case RECOMP_D3D_TEXTURE_FORMAT_DXT3: return SDL_GPU_TEXTUREFORMAT_BC2_RGBA_UNORM;
-    case RECOMP_D3D_TEXTURE_FORMAT_DXT5: return SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM;
-    case RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8:
-    case RECOMP_D3D_TEXTURE_FORMAT_P8: return SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
-    case RECOMP_D3D_TEXTURE_FORMAT_A8: return SDL_GPU_TEXTUREFORMAT_A8_UNORM;
-    default: return SDL_GPU_TEXTUREFORMAT_INVALID;
-    }
-}
-
-bool isSwizzledTextureFormat(uint32_t format_byte)
-{
-    return format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8 ||
-           format_byte == RECOMP_D3D_TEXTURE_FORMAT_A8;
-}
 
 struct QueuedDraw {
     SDL_GPUGraphicsPipeline *pipeline = nullptr;
@@ -464,63 +333,6 @@ struct PipelineKeyHash {
 };
 
 #ifdef __ANDROID__
-// Android Dynamic Performance Framework (ADPF) via dlsym so minSdk 26 stays
-// compatible while Android 12+ (Snapdragon 8s Gen 4 / HyperOS / ColorOS / Dimensity)
-// boosts CPU & GPU clocks dynamically to maintain locked 60 FPS (16.67 ms target).
-struct AndroidAdpfHint {
-    void *manager = nullptr;
-    void *session = nullptr;
-    void (*report_work)(void *, int64_t) = nullptr;
-    void (*close_session)(void *) = nullptr;
-    std::chrono::steady_clock::time_point frame_start{};
-    bool frame_started = false;
-
-    void init(int32_t guest_tid, int32_t render_tid) {
-        void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
-        if (!lib) return;
-        using GetMgrFn = void *(*)();
-        using CreateFn = void *(*)(void *, const int32_t *, size_t, int64_t);
-        using ReportFn = void (*)(void *, int64_t);
-        using CloseFn = void (*)(void *);
-        auto get_mgr = reinterpret_cast<GetMgrFn>(dlsym(lib, "APerformanceHint_getManager"));
-        auto create = reinterpret_cast<CreateFn>(dlsym(lib, "APerformanceHint_createSession"));
-        report_work = reinterpret_cast<ReportFn>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
-        close_session = reinterpret_cast<CloseFn>(dlsym(lib, "APerformanceHint_closeSession"));
-        if (!get_mgr || !create || !report_work) return;
-        manager = get_mgr();
-        if (!manager) return;
-        int32_t tids[2] = {guest_tid, render_tid};
-        const size_t count = (render_tid > 0 && render_tid != guest_tid) ? 2u : 1u;
-        // 13.5 ms target work duration gives 3.17 ms headroom below 16.67 ms so
-        // Qualcomm WALT / HyperOS keeps Prime + Big cores boosted on heavy stages.
-        session = create(manager, tids, count, 13500000LL);
-        if (session) {
-            __android_log_print(ANDROID_LOG_INFO, "ProjectTenshinPerf",
-                                "ADPF PerformanceHint session active (guest=%d render=%d target=13.5ms)",
-                                guest_tid, render_tid);
-        }
-    }
-
-    void onPresent() {
-        const auto now = std::chrono::steady_clock::now();
-        if (session && report_work && frame_started) {
-            const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - frame_start).count();
-            if (ns > 0 && ns < 500000000LL) {
-                report_work(session, ns);
-            }
-        }
-        frame_start = now;
-        frame_started = true;
-    }
-
-    void shutdown() {
-        if (session && close_session) {
-            close_session(session);
-        }
-        session = nullptr;
-    }
-};
-
 struct AsyncRenderJob {
     enum class Kind { Clear, CopyBackbuffer, UploadTexture, Gamma, Flush, Present } kind = Kind::Flush;
     SDL_GPUTexture *clear_color_tex = nullptr;
@@ -604,6 +416,10 @@ struct RecompD3dPresenter {
     std::unordered_multimap<uint32_t, uint32_t> texture_index;
     uint32_t texture_count = 0u;
     uint32_t next_texture_slot = 0u;
+    uint32_t max_texture_slots = kTextureSlots;
+    uint64_t texture_bytes = 0u;
+    uint64_t texture_byte_budget = 0u; // 0 = unlimited; bounded on Mali/low-RAM to avoid OOM
+    uint32_t initial_tex_transfer_cap = 4u * 1024u * 1024u;
     // Fast direct-mapped L1 texture cache (static non-linear, non-palettized textures)
     struct TexL1Entry {
         uint32_t data = 0u;
@@ -646,9 +462,13 @@ struct RecompD3dPresenter {
     std::deque<AsyncRenderJob> render_queue;
     std::vector<DrawSegment> render_free_segments;
     std::atomic<int32_t> render_tid{0};
+    std::atomic<bool> app_backgrounded{false};
     bool render_busy = false;
     bool render_stop = false;
     uint32_t render_pending_presents = 0u;
+    uint32_t max_pending_presents = 3u;
+    size_t pending_upload_bytes = 0u;
+    size_t max_pending_upload_bytes = 24u * 1024u * 1024u;
 #endif
 
     float scale = 1.0f;
@@ -669,6 +489,9 @@ struct RecompD3dPresenter {
     bool bc1_supported = true;
     bool bc2_supported = true;
     bool bc3_supported = true;
+    bool depth_clamp_supported = true;
+    bool is_mali_gpu = false;
+    bool is_low_ram = false;
     bool simple_water = false;
 
     /* Modern water reads the scene drawn before it: a color copy taken at
@@ -720,18 +543,6 @@ namespace {
 RecompD3dPresenter *active_presenter = nullptr;
 bool immediate_present_setting = false;
 
-// The guest paces itself to 60 Hz. On Linux (gamescope on Steam Deck),
-// MAILBOX presents without a second wait for the swapchain.
-bool preferMailbox(bool immediate)
-{
-#ifdef __linux__
-    (void)immediate;
-    return true;
-#else
-    return immediate;
-#endif
-}
-
 /* The Windows virtual-key code of each key the keyboard model tracks, so it
    latches presses between samples as on Windows. */
 uint32_t virtualKey(SDL_Scancode code)
@@ -752,6 +563,8 @@ uint32_t virtualKey(SDL_Scancode code)
 #if defined(__ANDROID__) && defined(RECOMP_ANDROID_TOUCH_OVERLAY)
 extern "C" void recomp_android_touch_handle_event(const SDL_Event *event, int width, int height);
 #endif
+
+void drainRenderThread(RecompD3dPresenter *presenter);
 
 void pumpEvents(RecompD3dPresenter *presenter)
 {
@@ -798,6 +611,16 @@ void pumpEvents(RecompD3dPresenter *presenter)
                 recomp_input_keyboard_char(static_cast<unsigned char>(*c));
         } else if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
             recomp_input_keyboard_reset();
+#ifdef __ANDROID__
+        } else if (event.type == SDL_EVENT_WILL_ENTER_BACKGROUND ||
+                   event.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+            presenter->app_backgrounded.store(true, std::memory_order_release);
+            recomp_input_keyboard_reset();
+            drainRenderThread(presenter);
+        } else if (event.type == SDL_EVENT_WILL_ENTER_FOREGROUND ||
+                   event.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+            presenter->app_backgrounded.store(false, std::memory_order_release);
+#endif
         } else if (event.type == SDL_EVENT_QUIT) {
             presenter->close_requested = true;
         } else if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
@@ -1025,6 +848,12 @@ void unindexTexture(RecompD3dPresenter *presenter, uint32_t slot)
 void retireTexture(RecompD3dPresenter *presenter, TextureEntry &entry)
 {
     if (entry.texture) presenter->retired_textures.push_back(entry.texture);
+    if (presenter->texture_bytes >= entry.gpu_bytes) {
+        presenter->texture_bytes -= entry.gpu_bytes;
+    } else {
+        presenter->texture_bytes = 0u;
+    }
+    entry.gpu_bytes = 0u;
     entry.texture = nullptr;
 }
 
@@ -1212,7 +1041,7 @@ SDL_GPUTransferBuffer *acquireTexTransfer(RecompD3dPresenter *presenter, uint32_
             presenter->tex_upload_transfer = nullptr;
             presenter->tex_upload_capacity = 0u;
         }
-        const uint32_t cap = std::max(bytes, 4u * 1024u * 1024u);
+        const uint32_t cap = std::max(bytes, presenter->initial_tex_transfer_cap);
         SDL_GPUTransferBufferCreateInfo tbuf_info{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, cap, 0};
         presenter->tex_upload_transfer = SDL_CreateGPUTransferBuffer(presenter->device, &tbuf_info);
         if (presenter->tex_upload_transfer) presenter->tex_upload_capacity = cap;
@@ -1361,8 +1190,16 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
                         for (uint32_t y = 0u; y < desc.height; ++y) {
                             std::memcpy(dst + y * (desc.width * 4u), src + y * desc.pitch, desc.width * 4u);
                         }
+                        const size_t job_bytes = job.upload_data.size();
                         {
-                            std::lock_guard<std::mutex> lock(presenter->render_mutex);
+                            std::unique_lock<std::mutex> lock(presenter->render_mutex);
+                            if (presenter->pending_upload_bytes + job_bytes > presenter->max_pending_upload_bytes) {
+                                presenter->render_cv.wait(lock, [&]() {
+                                    return presenter->pending_upload_bytes <= presenter->max_pending_upload_bytes / 2u ||
+                                           presenter->render_stop;
+                                });
+                            }
+                            presenter->pending_upload_bytes += job_bytes;
                             presenter->render_queue.push_back(std::move(job));
                         }
                         presenter->render_cv.notify_one();
@@ -1491,6 +1328,25 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
         upload_size = static_cast<uint32_t>(unswizzled.size());
     }
 
+    // Enforce GPU VRAM budget on Mali (software DXT -> 4x-8x BGRA8) and low-RAM
+    // Android devices before creating a new texture so unified RAM never OOMs.
+    const uint32_t new_gpu_bytes = upload_size;
+    if (presenter->texture_byte_budget > 0u) {
+        uint32_t scanned = 0u;
+        while (presenter->texture_bytes + new_gpu_bytes > presenter->texture_byte_budget &&
+               scanned < presenter->max_texture_slots) {
+            const uint32_t evict_slot = presenter->next_texture_slot;
+            presenter->next_texture_slot = (presenter->next_texture_slot + 1u) % presenter->max_texture_slots;
+            ++scanned;
+            TextureEntry &evict = presenter->textures[evict_slot];
+            if (evict.used) {
+                unindexTexture(presenter, evict_slot);
+                retireTexture(presenter, evict);
+                evict.used = false;
+            }
+        }
+    }
+
     SDL_GPUTextureCreateInfo tex_info{};
     tex_info.type = SDL_GPU_TEXTURETYPE_2D;
     tex_info.format = format;
@@ -1520,8 +1376,16 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
             const auto *raw = static_cast<const uint8_t *>(upload_bytes);
             job.upload_data.assign(raw, raw + upload_size);
         }
+        const size_t job_bytes = job.upload_data.size();
         {
-            std::lock_guard<std::mutex> lock(presenter->render_mutex);
+            std::unique_lock<std::mutex> lock(presenter->render_mutex);
+            if (presenter->pending_upload_bytes + job_bytes > presenter->max_pending_upload_bytes) {
+                presenter->render_cv.wait(lock, [&]() {
+                    return presenter->pending_upload_bytes <= presenter->max_pending_upload_bytes / 2u ||
+                           presenter->render_stop;
+                });
+            }
+            presenter->pending_upload_bytes += job_bytes;
             presenter->render_queue.push_back(std::move(job));
         }
         presenter->render_cv.notify_one();
@@ -1589,6 +1453,8 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
     entry.width = desc.width;
     entry.height = desc.height;
     entry.mip_levels = levels;
+    entry.gpu_bytes = new_gpu_bytes;
+    presenter->texture_bytes += new_gpu_bytes;
     entry.fingerprint = (fingerprinted || linear_bgra) ? get_fingerprint() : 0u;
     entry.last_verified_present = presenter->present_count;
     entry.texture = gpu_tex;
@@ -1598,8 +1464,8 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
     if (!linear_bgra && !palettized) {
         presenter->tex_l1[(desc.data >> 6u) & 31u] = {desc.data, slot};
     }
-    presenter->next_texture_slot = (presenter->next_texture_slot + 1u) % kTextureSlots;
-    if (presenter->texture_count < kTextureSlots) ++presenter->texture_count;
+    presenter->next_texture_slot = (presenter->next_texture_slot + 1u) % presenter->max_texture_slots;
+    if (presenter->texture_count < presenter->max_texture_slots) ++presenter->texture_count;
     return gpu_tex;
 }
 
@@ -2630,7 +2496,10 @@ static bool loadShaderc() {
 
 static void *s_persistent_compiler = nullptr;
 static void *s_persistent_options = nullptr;
-static std::mutex s_compiler_mutex;
+static std::mutex &compilerMutex() {
+    static auto *m = new std::mutex();
+    return *m;
+}
 
 static std::vector<uint32_t> compileGlslToSpirv(const std::string &source, SDL_GPUShaderStage stage) {
     std::vector<uint32_t> spv;
@@ -2651,7 +2520,7 @@ static std::vector<uint32_t> compileGlslToSpirv(const std::string &source, SDL_G
 #endif
         return spv;
     }
-    std::lock_guard<std::mutex> lock(s_compiler_mutex);
+    std::lock_guard<std::mutex> lock(compilerMutex());
     if (!s_persistent_compiler) {
         s_persistent_compiler = s_shaderc_init();
         if (s_shaderc_opt_init) {
@@ -2815,8 +2684,8 @@ void appendPipelineCacheRecord(const PipelineKey &pkey, const uint32_t (*program
 {
     const std::string path = pipelineCachePath();
     if (path.empty()) return;
-    static std::mutex file_mutex;
-    std::lock_guard<std::mutex> lock(file_mutex);
+    static auto *file_mutex = new std::mutex();
+    std::lock_guard<std::mutex> lock(*file_mutex);
     std::ofstream out(path, std::ios::binary | std::ios::app);
     if (!out) return;
     const uint32_t magic = kPipelineCacheMagic;
@@ -2858,6 +2727,7 @@ SDL_GPUGraphicsPipeline *createPipelineForKey(RecompD3dPresenter *presenter,
     pinfo.multisample_state.enable_alpha_to_coverage = pkey.alpha_to_coverage;
 
     pinfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    pinfo.rasterizer_state.enable_depth_clip = !presenter->depth_clamp_supported;
     if (pkey.cull_mode == RECOMP_D3D_CULL_NONE) {
         pinfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
         pinfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_CLOCKWISE;
@@ -2983,6 +2853,12 @@ SDL_GPUGraphicsPipeline *createPipelineForKey(RecompD3dPresenter *presenter,
 void precompileBootShaders(RecompD3dPresenter *p)
 {
     precompiling = true;
+#ifdef __linux__
+    // Background shaderc compilation must run across all online CPUs (including
+    // little cores on 2+6 MediaTek Dimensity/Helio SoCs), never pinned to the
+    // guest/render big cluster.
+    projecttenshin::host::unpin_current_thread_all_online();
+#endif
     for (const uint32_t fvf : kBootDrawFvfs) {
         if (p->precompile_stop.load()) return;
         RecompD3dVertexLayout layout{};
@@ -3111,6 +2987,7 @@ bool ensureGammaPass(RecompD3dPresenter *p)
         info.vertex_shader = vs;
         info.fragment_shader = fs;
         info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+        info.rasterizer_state.enable_depth_clip = !p->depth_clamp_supported;
         info.target_info.color_target_descriptions = &color;
         info.target_info.num_color_targets = 1;
         p->gamma_pipeline = SDL_CreateGPUGraphicsPipeline(p->device, &info);
@@ -3603,8 +3480,9 @@ void executePresentNow(RecompD3dPresenter *presenter, const RecompOverlayText &o
     }
     SDL_GPUTexture *swapchain_tex = nullptr;
     Uint32 swap_w = 0, swap_h = 0;
+    const bool bg = presenter->app_backgrounded.load(std::memory_order_acquire);
     const auto swap_t0 = std::chrono::steady_clock::now();
-    const bool got_swapchain = SDL_WaitAndAcquireGPUSwapchainTexture(
+    const bool got_swapchain = !bg && SDL_WaitAndAcquireGPUSwapchainTexture(
             cmdbuf, presenter->window, &swapchain_tex, &swap_w, &swap_h);
     presenter->second_swap_ms += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - swap_t0).count();
@@ -3657,7 +3535,7 @@ void executePresentNow(RecompD3dPresenter *presenter, const RecompOverlayText &o
 
 void renderThreadMain(RecompD3dPresenter *p)
 {
-    projecttenshin::host::pin_guest_thread_performance_cluster();
+    projecttenshin::host::pin_thread_performance_cluster("render");
     ::setpriority(PRIO_PROCESS, 0, -8);
     const int32_t tid = static_cast<int32_t>(gettid());
     p->render_tid.store(tid, std::memory_order_release);
@@ -3787,8 +3665,17 @@ void renderThreadMain(RecompD3dPresenter *p)
             executePresentNow(p, job.overlay);
         }
 
+        const size_t job_upload_bytes = (job.kind == AsyncRenderJob::Kind::UploadTexture)
+            ? job.upload_data.size() : 0u;
         {
             std::lock_guard<std::mutex> lock(p->render_mutex);
+            if (job_upload_bytes > 0u) {
+                if (p->pending_upload_bytes >= job_upload_bytes) {
+                    p->pending_upload_bytes -= job_upload_bytes;
+                } else {
+                    p->pending_upload_bytes = 0u;
+                }
+            }
             if (job.kind == AsyncRenderJob::Kind::Flush && p->render_free_segments.size() < 4u) {
                 job.segment.target_color = nullptr;
                 job.segment.target_depth = nullptr;
@@ -4045,12 +3932,40 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
 #else
     const SDL_GPUShaderFormat formats = SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_SPIRV;
 #endif
-    SDL_GPUDevice *device = SDL_CreateGPUDevice(formats, false, nullptr);
+#ifdef __linux__
+    // Unpin before creating the Vulkan device so Mali/Adreno driver worker threads
+    // inherit all online CPUs instead of being trapped on a 2-core big cluster.
+    projecttenshin::host::unpin_current_thread_all_online();
+#endif
+    bool depth_clamp_supported = true;
+    SDL_GPUDevice *device = createCompatibleGpuDevice(formats, depth_clamp_supported);
+#ifdef __linux__
+    if (const char *pin_perf = std::getenv("PROJECTTENSHIN_PIN_PERF");
+        pin_perf != nullptr && std::strcmp(pin_perf, "1") == 0) {
+        projecttenshin::host::set_current_thread_cpus(
+            []() {
+                const auto t = projecttenshin::host::detect_topology();
+                return !t.gold_cores.empty() ? t.gold_cores : t.prime_cores;
+            }());
+    }
+#endif
     if (!device) {
         std::fprintf(stderr, "[presenter] SDL create GPU device failed: %s\n", SDL_GetError());
         SDL_QuitSubSystem(SDL_INIT_VIDEO);
         return RECOMP_D3D_PRESENTER_HOST_FAILURE;
     }
+
+    const auto freedreno = projecttenshin::vulkan::probe_freedreno_environment();
+    SDL_PropertiesID dev_props = SDL_GetGPUDeviceProperties(device);
+    const char *gpu_name = dev_props
+        ? SDL_GetStringProperty(dev_props, SDL_PROP_GPU_DEVICE_NAME_STRING, "unknown")
+        : "unknown";
+    const char *gpu_driver_info = dev_props
+        ? SDL_GetStringProperty(dev_props, SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING, "")
+        : "";
+    const bool is_mali_gpu = freedreno.is_mali || freedreno.is_mediatek ||
+                             projecttenshin::vulkan::is_mali_gpu_name(gpu_name);
+    const bool is_low_ram = freedreno.is_low_ram;
 
     float scale = 1.0f;
     if (const char *scale_env = std::getenv("RECOMP_D3D_SCALE")) {
@@ -4150,20 +4065,20 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
 #endif
 
     SDL_GPUPresentMode present_mode = SDL_GPU_PRESENTMODE_VSYNC;
-    if (preferMailbox(immediate_present_setting) &&
+    if (preferMailbox(immediate_present_setting, is_mali_gpu) &&
         SDL_WindowSupportsGPUPresentMode(device, window, SDL_GPU_PRESENTMODE_MAILBOX)) {
         present_mode = SDL_GPU_PRESENTMODE_MAILBOX;
     }
     SDL_SetGPUSwapchainParameters(
         device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, present_mode);
 #ifdef __ANDROID__
-    SDL_SetGPUAllowedFramesInFlight(device, 3);
+    const uint32_t allowed_frames_in_flight = is_low_ram ? 2u : 3u;
+    SDL_SetGPUAllowedFramesInFlight(device, allowed_frames_in_flight);
 #endif
 
-    // Select depth-stencil format. On Qualcomm Adreno (Freedreno/Turnip),
-    // D24_UNORM_S8_UINT matches the Xbox NV2A natively and runs on Adreno's
-    // UBWC/LRZ tiled fast-path; D32_FLOAT_S8_UINT remains the default elsewhere.
-    const auto freedreno = projecttenshin::vulkan::probe_freedreno_environment();
+    // Select depth-stencil format. On Qualcomm Adreno and ARM Mali / MediaTek,
+    // D24_UNORM_S8_UINT matches the Xbox NV2A natively and halves depth bandwidth;
+    // D32_FLOAT_S8_UINT remains the default elsewhere.
     const auto depth_pref = projecttenshin::vulkan::parse_depth_preference(
         std::getenv("RECOMP_VK_DEPTH_FORMAT"));
     const bool has_d24s8 = SDL_GPUTextureSupportsFormat(
@@ -4294,15 +4209,17 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     sampler_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     SDL_GPUSampler *point_sampler = SDL_CreateGPUSampler(device, &sampler_info);
 
-    // Initial dynamic ring buffers
-    SDL_GPUBufferCreateInfo vb_info{SDL_GPU_BUFFERUSAGE_VERTEX, kInitialVertexCapacity, 0};
+    // Initial dynamic ring buffers (halved on <=4 GB Android phones to save unified RAM)
+    const uint32_t init_vb_cap = is_low_ram ? (kInitialVertexCapacity / 2u) : kInitialVertexCapacity;
+    const uint32_t init_ib_cap = is_low_ram ? (kInitialIndexCapacity / 2u) : kInitialIndexCapacity;
+    SDL_GPUBufferCreateInfo vb_info{SDL_GPU_BUFFERUSAGE_VERTEX, init_vb_cap, 0};
     SDL_GPUBuffer *vb = SDL_CreateGPUBuffer(device, &vb_info);
-    SDL_GPUBufferCreateInfo ib_info{SDL_GPU_BUFFERUSAGE_INDEX, kInitialIndexCapacity, 0};
+    SDL_GPUBufferCreateInfo ib_info{SDL_GPU_BUFFERUSAGE_INDEX, init_ib_cap, 0};
     SDL_GPUBuffer *ib = SDL_CreateGPUBuffer(device, &ib_info);
 
-    SDL_GPUTransferBufferCreateInfo vtb_info{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, kInitialVertexCapacity, 0};
+    SDL_GPUTransferBufferCreateInfo vtb_info{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, init_vb_cap, 0};
     SDL_GPUTransferBuffer *vtb = SDL_CreateGPUTransferBuffer(device, &vtb_info);
-    SDL_GPUTransferBufferCreateInfo itb_info{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, kInitialIndexCapacity, 0};
+    SDL_GPUTransferBufferCreateInfo itb_info{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, init_ib_cap, 0};
     SDL_GPUTransferBuffer *itb = SDL_CreateGPUTransferBuffer(device, &itb_info);
 
     if (!vb || !ib || !vtb || !itb || !dummy_texture ||
@@ -4360,6 +4277,24 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     p->bc1_supported = bc1_supported;
     p->bc2_supported = bc2_supported;
     p->bc3_supported = bc3_supported;
+    p->depth_clamp_supported = depth_clamp_supported;
+    p->is_mali_gpu = is_mali_gpu || !bc1_supported;
+    p->is_low_ram = is_low_ram;
+    p->draw_vertex_capacity = init_vb_cap;
+    p->draw_index_capacity = init_ib_cap;
+    p->initial_tex_transfer_cap = is_low_ram ? (2u * 1024u * 1024u) : (4u * 1024u * 1024u);
+    const bool sw_dxt = !bc1_supported || !bc2_supported || !bc3_supported;
+    if (is_low_ram) {
+        p->texture_byte_budget = 128ull * 1024ull * 1024ull;
+        p->max_texture_slots = 1024u;
+    } else if (sw_dxt) {
+        p->texture_byte_budget = 256ull * 1024ull * 1024ull;
+        p->max_texture_slots = 2048u;
+    }
+#ifdef __ANDROID__
+    p->max_pending_presents = allowed_frames_in_flight;
+    p->max_pending_upload_bytes = is_low_ram ? (8u * 1024u * 1024u) : (24u * 1024u * 1024u);
+#endif
     p->simple_water = simple_water;
     p->owner_thread = std::this_thread::get_id();
     const char *performance = std::getenv("RECOMP_PERF_COUNTER");
@@ -4384,12 +4319,18 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     p->draw_index_transfer = itb;
 
     std::fprintf(stderr,
-        "[presenter] initialized driver=%s scale=%.2f resolution=%ux%u window=%ux%u widescreen=%d msaa=%ux depth=%s a8=%d bc=%d%d%d water=%s freedreno=%d\n",
-        SDL_GetGPUDeviceDriver(device), scale, main_w, main_h, win_w, win_h, widescreen ? 1 : 0, msaa_count,
+        "[presenter] initialized driver=%s gpu=\"%s\" driver_info=\"%s\" scale=%.2f resolution=%ux%u window=%ux%u widescreen=%d msaa=%ux depth=%s a8=%d bc=%d%d%d depth_clamp=%d water=%s freedreno=%d mali=%d mediatek=%d ram=%lluMB tex_budget=%lluMB\n",
+        SDL_GetGPUDeviceDriver(device), gpu_name, gpu_driver_info,
+        scale, main_w, main_h, win_w, win_h, widescreen ? 1 : 0, msaa_count,
         depth_format == SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT ? "d24s8" : "d32s8",
         a8_supported ? 1 : 0, bc1_supported ? 1 : 0, bc2_supported ? 1 : 0, bc3_supported ? 1 : 0,
+        depth_clamp_supported ? 1 : 0,
         simple_water ? "simple" : "modern",
-        freedreno.freedreno_icd_found ? 1 : 0);
+        freedreno.freedreno_icd_found ? 1 : 0,
+        p->is_mali_gpu ? 1 : 0,
+        freedreno.is_mediatek ? 1 : 0,
+        static_cast<unsigned long long>(freedreno.total_ram_mb),
+        static_cast<unsigned long long>(p->texture_byte_budget / (1024ull * 1024ull)));
 
     try {
         p->precompile_thread = std::thread(precompileBootShaders, p);
@@ -4543,7 +4484,7 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
                 const auto wait_t0 = std::chrono::steady_clock::now();
                 std::unique_lock<std::mutex> lock(presenter->render_mutex);
                 presenter->render_cv.wait(lock, [&]() {
-                    return presenter->render_pending_presents < 3u;
+                    return presenter->render_pending_presents < presenter->max_pending_presents;
                 });
                 presenter->second_wait_ms += std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - wait_t0).count();
@@ -5243,6 +5184,13 @@ RecompD3dPresenterError recomp_d3d_presenter_release_memory(
         if (entry.used && released(entry.data)) {
             unindexTexture(presenter, i);
             if (entry.texture) SDL_ReleaseGPUTexture(presenter->device, entry.texture);
+            if (presenter->texture_bytes >= entry.gpu_bytes) {
+                presenter->texture_bytes -= entry.gpu_bytes;
+            } else {
+                presenter->texture_bytes = 0u;
+            }
+            entry.gpu_bytes = 0u;
+            entry.texture = nullptr;
             entry.used = false;
         }
     }
@@ -5375,7 +5323,7 @@ void recomp_d3d_presenter_set_immediate_present(bool enabled)
 {
     immediate_present_setting = enabled;
     if (active_presenter && active_presenter->window && active_presenter->device) {
-        const auto mode = preferMailbox(enabled) &&
+        const auto mode = preferMailbox(enabled, active_presenter->is_mali_gpu) &&
             SDL_WindowSupportsGPUPresentMode(
                 active_presenter->device, active_presenter->window, SDL_GPU_PRESENTMODE_MAILBOX)
             ? SDL_GPU_PRESENTMODE_MAILBOX : SDL_GPU_PRESENTMODE_VSYNC;

@@ -40,10 +40,12 @@ int main(int argc, char **argv) {
     }
 
     const auto fd = projecttenshin::vulkan::probe_freedreno_environment();
-    std::printf("[soc] model=%s snapdragon=%d freedreno_icd=%d (%s)\n",
+    std::printf("[soc] model=%s snapdragon=%d mediatek=%d mali=%d ram=%lluMB icd=%s\n",
         fd.soc_model.empty() ? "unknown" : fd.soc_model.c_str(),
         fd.is_snapdragon ? 1 : 0,
-        fd.freedreno_icd_found ? 1 : 0,
+        fd.is_mediatek ? 1 : 0,
+        fd.is_mali ? 1 : 0,
+        static_cast<unsigned long long>(fd.total_ram_mb),
         fd.icd_path.empty() ? "none" : fd.icd_path.c_str());
 
     const std::string cache_dir = projecttenshin::vulkan::resolve_shader_cache_dir();
@@ -59,10 +61,22 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    SDL_GPUDevice *device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, "vulkan");
-    if (!device) {
-        device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, false, nullptr);
-    }
+    auto create_probe_device = [](bool require_depth_clamp, const char *name) -> SDL_GPUDevice * {
+        SDL_PropertiesID props = SDL_CreateProperties();
+        if (!props) return nullptr;
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN, false);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN, false);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, require_depth_clamp);
+        if (name) SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, name);
+        SDL_GPUDevice *dev = SDL_CreateGPUDeviceWithProperties(props);
+        SDL_DestroyProperties(props);
+        return dev;
+    };
+    SDL_GPUDevice *device = create_probe_device(true, "vulkan");
+    if (!device) device = create_probe_device(false, "vulkan");
+    if (!device) device = create_probe_device(false, nullptr);
     if (!device) {
         std::fprintf(stderr, "[vk] SDL_CreateGPUDevice(SPIRV/Vulkan) failed: %s\n", SDL_GetError());
         SDL_Quit();
@@ -70,8 +84,12 @@ int main(int argc, char **argv) {
     }
 
     const char *driver = SDL_GetGPUDeviceDriver(device);
-    std::printf("[vk] SDL_GPU driver=%s spirv=%d\n",
-        driver ? driver : "unknown",
+    SDL_PropertiesID dev_props = SDL_GetGPUDeviceProperties(device);
+    const char *gpu_name = dev_props
+        ? SDL_GetStringProperty(dev_props, SDL_PROP_GPU_DEVICE_NAME_STRING, "unknown")
+        : "unknown";
+    std::printf("[vk] SDL_GPU driver=%s gpu=\"%s\" spirv=%d\n",
+        driver ? driver : "unknown", gpu_name,
         (SDL_GetGPUShaderFormats(device) & SDL_GPU_SHADERFORMAT_SPIRV) ? 1 : 0);
 
     auto check_fmt = [&](const char *name, SDL_GPUTextureFormat fmt, SDL_GPUTextureUsageFlags usage) {

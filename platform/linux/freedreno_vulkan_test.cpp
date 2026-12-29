@@ -48,6 +48,31 @@ static void test_snapdragon_cluster_classification() {
     assert(t8g2.gold_cores.size() == 5);
     assert(t8g2.silver_cores.size() == 3);
 
+    // MediaTek Dimensity 700 (Samsung Galaxy A14 5G / MT6833):
+    // 6x Cortex-A55 @ 2.0 GHz + 2x Cortex-A76 @ 2.2 GHz
+    std::vector<projecttenshin::host::CpuCoreInfo> dimensity700 = {
+        {0, 2000000, true}, {1, 2000000, true}, {2, 2000000, true},
+        {3, 2000000, true}, {4, 2000000, true}, {5, 2000000, true},
+        {6, 2200000, true}, {7, 2200000, true},
+    };
+    auto td700 = projecttenshin::host::classify_topology(dimensity700);
+    assert(td700.heterogeneous);
+    assert(td700.prime_cores.size() == 2 && td700.prime_cores[0] == 6 && td700.prime_cores[1] == 7);
+    assert(td700.gold_cores.size() == 2); // dual-cluster: perf == big/prime (cores 6, 7)
+    assert(td700.silver_cores.size() == 6);
+
+    // MediaTek Dimensity 9000 (MT6983): 4x A510 @ 1.8 GHz, 3x A710 @ 2.85 GHz, 1x X2 @ 3.05 GHz
+    std::vector<projecttenshin::host::CpuCoreInfo> dimensity9000 = {
+        {0, 1800000, true}, {1, 1800000, true}, {2, 1800000, true}, {3, 1800000, true},
+        {4, 2850000, true}, {5, 2850000, true}, {6, 2850000, true},
+        {7, 3050000, true},
+    };
+    auto td9000 = projecttenshin::host::classify_topology(dimensity9000);
+    assert(td9000.heterogeneous);
+    assert(td9000.prime_cores.size() == 1 && td9000.prime_cores[0] == 7);
+    assert(td9000.gold_cores.size() == 4); // cores 4, 5, 6, 7
+    assert(td9000.silver_cores.size() == 4);
+
     // Homogeneous 4-core CPU
     std::vector<projecttenshin::host::CpuCoreInfo> uniform = {
         {0, 1512000, true}, {1, 1512000, true}, {2, 1512000, true}, {3, 1512000, true},
@@ -55,6 +80,49 @@ static void test_snapdragon_cluster_classification() {
     auto tuni = projecttenshin::host::classify_topology(uniform);
     assert(!tuni.heterogeneous);
     assert(tuni.prime_cores.size() == 4);
+}
+
+static void test_mediatek_mali_and_ram_detection() {
+    using namespace projecttenshin::vulkan;
+
+    // Samsung Galaxy A14 5G (MediaTek Dimensity 700 / MT6833 + Mali-G57 MC2)
+    FreedrenoInfo a14{};
+    classify_mobile_soc("Mediatek", "MT6833", "mt6833", "mt6833", a14);
+    assert(!a14.is_snapdragon);
+    assert(a14.is_mediatek);
+    assert(a14.is_mali);
+    assert(a14.soc_model == "MT6833");
+
+    // MediaTek Helio G99 (MT6789)
+    FreedrenoInfo g99{};
+    classify_mobile_soc("MTK", "Helio G99", "mt6789", "mt6789", g99);
+    assert(!g99.is_snapdragon);
+    assert(g99.is_mediatek);
+    assert(g99.is_mali);
+
+    // Qualcomm Snapdragon 8 Gen 2
+    FreedrenoInfo sd{};
+    classify_mobile_soc("Qualcomm", "SM8550", "kalama", "qcom", sd);
+    assert(sd.is_snapdragon);
+    assert(!sd.is_mediatek);
+    assert(!sd.is_mali);
+
+    // GPU name classification
+    assert(is_mali_gpu_name("Mali-G57 MC2"));
+    assert(is_mali_gpu_name("Immortalis-G715 MC11"));
+    assert(is_mali_gpu_name("PowerVR Rogue GE8320"));
+    assert(!is_mali_gpu_name("Adreno (TM) 740"));
+    assert(!is_mali_gpu_name(nullptr));
+
+    // /proc/meminfo parsing (4 GB Galaxy A14 reports ~3.7 GB)
+    const uint64_t mb_4g = parse_meminfo_total_mb("MemTotal:        3812456 kB\nMemFree:          412000 kB\n");
+    assert(mb_4g == 3723ull);
+    assert(mb_4g <= 4608ull);
+
+    const uint64_t mb_12g = parse_meminfo_total_mb("MemTotal:       11845632 kB\n");
+    assert(mb_12g == 11568ull);
+    assert(mb_12g > 4608ull);
+    assert(parse_meminfo_total_mb("") == 0ull);
 }
 
 static void test_spirv_disk_cache() {
@@ -107,6 +175,7 @@ static void test_depth_preference() {
 int main() {
     test_cpulist_parsing();
     test_snapdragon_cluster_classification();
+    test_mediatek_mali_and_ram_detection();
     test_spirv_disk_cache();
     test_depth_preference();
     std::printf("ProjectTenshin Linux host-layer tests passed.\n");

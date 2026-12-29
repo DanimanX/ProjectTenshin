@@ -36,6 +36,10 @@ extern "C" {
 #include <cstring>
 #include <iostream>
 #include <string>
+#ifdef __ANDROID__
+#include <cstdio>
+#include <unistd.h>
+#endif
 
 extern "C" void recomp_kernel_run_threads(void);
 extern "C" RecompFunction recomp_program_lookup(std::uint32_t guest_address);
@@ -168,6 +172,29 @@ void chooseScreenShape(bool online)
 }
 #endif
 
+void runnerFatalExit(int code)
+{
+    std::fflush(nullptr);
+#ifdef __ANDROID__
+    _exit(code);
+#else
+    std::exit(code);
+#endif
+}
+
+#ifndef RECOMP_DOAXBV_BINDINGS
+const char *compiledDoa3RegionName()
+{
+#if defined(RECOMP_DOA3_EUR_BINDINGS)
+    return "Europe 3.2";
+#elif defined(RECOMP_DOA3_JP_BINDINGS)
+    return "Japan 3.1";
+#else
+    return "USA 3.0";
+#endif
+}
+#endif
+
 VOID WINAPI rebootGuest(void *)
 {
     recomp_reset_runtime_modules();
@@ -184,7 +211,7 @@ void bootGuest()
     // Per boot: a session keeps its saves apart (recomp_save_session).
     if (!recomp_save_initialize(recomp_disc_root_path)) {
         std::cerr << "recomp runner: save recovery failed; guest not started\n";
-        std::exit(2);
+        runnerFatalExit(2);
     }
     const doaxbv::XbeMetadata &xbe = bootConfig.xbe.metadata;
     {
@@ -192,13 +219,13 @@ void bootGuest()
         std::string error;
         if (!mapXbe(bootConfig.xbe, memory, error)) {
             std::cerr << "recomp runner: " << error << '\n';
-            std::exit(1);
+            runnerFatalExit(1);
         }
         std::memcpy(bootConfig.ram, memory.data(), kRamSize);
     }
     if (!xbox_HeapSetImageEnd(xbe.header.baseAddress + xbe.header.sizeImage)) {
         std::cerr << "recomp runner: invalid heap image boundary\n";
-        std::exit(1);
+        runnerFatalExit(1);
     }
     static RecompMemoryRegion region;
     region = {0u, kRamSize, bootConfig.ram};
@@ -212,7 +239,7 @@ void bootGuest()
             xbe.selectedKernelThunkAddress,
             xbe.kernelThunks.size()) != 0) {
         std::cerr << "recomp runner: x86-32 JIT engine initialization failed\n";
-        std::exit(2);
+        runnerFatalExit(2);
     }
 #endif
     /* Both sides must compute the same frames from the same pads. */
@@ -261,7 +288,14 @@ void bootGuest()
 
     if (!recomp_dispatch(xbe.selectedEntryPoint)) {
         std::cerr << "recomp runner: entry point is not registered\n";
-        std::exit(2);
+#ifndef RECOMP_DOAXBV_BINDINGS
+        std::cerr << "recomp runner: disc region mismatch — this build expects Dead or Alive 3 "
+                  << compiledDoa3RegionName()
+                  << ", but loaded XBE has region=" << std::hex << xbe.certificate.gameRegion
+                  << " version=" << std::dec << xbe.certificate.version
+                  << " sha256=" << xbe.fileSha256.substr(0, 12) << '\n';
+#endif
+        runnerFatalExit(2);
     }
     recomp_kernel_run_threads();
     std::cout << "entry=" << doaxbv::hex32(xbe.selectedEntryPoint)

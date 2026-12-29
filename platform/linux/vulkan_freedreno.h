@@ -158,10 +158,93 @@ inline bool spirv_cache_save(
 
 struct FreedrenoInfo {
     bool is_snapdragon = false;
+    bool is_mediatek = false;
+    bool is_mali = false;
     bool freedreno_icd_found = false;
+    bool mali_icd_found = false;
+    uint64_t total_ram_mb = 0;
+    bool is_low_ram = false; // <= 4.5 GB physical RAM (e.g. 4 GB Android phones)
     std::string icd_path;
     std::string soc_model;
 };
+
+inline bool contains_ci(const std::string &hay, const char *needle) {
+    if (hay.empty() || !needle) return false;
+    std::string h = hay;
+    std::string n = needle;
+    for (char &c : h) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    for (char &c : n) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return h.find(n) != std::string::npos;
+}
+
+inline bool is_mali_gpu_name(const char *gpu_name) {
+    if (!gpu_name || gpu_name[0] == '\0') return false;
+    const std::string s(gpu_name);
+    return contains_ci(s, "mali") || contains_ci(s, "immortalis") || contains_ci(s, "powervr");
+}
+
+inline uint64_t parse_meminfo_total_mb(const std::string &meminfo_text) {
+    const auto pos = meminfo_text.find("MemTotal:");
+    if (pos == std::string::npos) return 0;
+    const char *p = meminfo_text.c_str() + pos + 9;
+    while (*p == ' ' || *p == '\t') ++p;
+    char *end = nullptr;
+    const unsigned long long kb = std::strtoull(p, &end, 10);
+    if (end == p || kb == 0) return 0;
+    return static_cast<uint64_t>(kb / 1024ull);
+}
+
+inline uint64_t read_total_ram_mb() {
+#if defined(__linux__)
+    std::ifstream in("/proc/meminfo");
+    if (!in.is_open()) return 0;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.rfind("MemTotal:", 0) == 0) {
+            return parse_meminfo_total_mb(line);
+        }
+    }
+#endif
+    return 0;
+}
+
+inline void classify_mobile_soc(
+    const std::string &soc_mfr, const std::string &soc_model,
+    const std::string &board_plat, const std::string &hardware,
+    FreedrenoInfo &info) {
+    info.soc_model = !soc_model.empty() ? soc_model
+                   : (!board_plat.empty() ? board_plat : hardware);
+    if (contains_ci(soc_mfr, "qualcomm") || contains_ci(soc_mfr, "qti") ||
+        contains_ci(soc_model, "sm8") || contains_ci(soc_model, "sm7") ||
+        contains_ci(soc_model, "sm6") || contains_ci(soc_model, "sdm") ||
+        contains_ci(soc_model, "snapdragon") || contains_ci(soc_model, "adreno") ||
+        contains_ci(board_plat, "kona") || contains_ci(board_plat, "lahaina") ||
+        contains_ci(board_plat, "taro") || contains_ci(board_plat, "kalama") ||
+        contains_ci(board_plat, "pineapple") || contains_ci(board_plat, "sun") ||
+        contains_ci(hardware, "qcom")) {
+        info.is_snapdragon = true;
+    }
+    if (contains_ci(soc_mfr, "mediatek") || contains_ci(soc_mfr, "mtk") ||
+        contains_ci(soc_model, "dimensity") || contains_ci(soc_model, "helio") ||
+        contains_ci(soc_model, "mt67") || contains_ci(soc_model, "mt68") ||
+        contains_ci(soc_model, "mt69") || contains_ci(soc_model, "mt81") ||
+        contains_ci(soc_model, "mt87") ||
+        contains_ci(board_plat, "mt67") || contains_ci(board_plat, "mt68") ||
+        contains_ci(board_plat, "mt69") || contains_ci(board_plat, "mt81") ||
+        contains_ci(board_plat, "mt87") ||
+        contains_ci(hardware, "mt67") || contains_ci(hardware, "mt68") ||
+        contains_ci(hardware, "mt69") || contains_ci(hardware, "mt81") ||
+        contains_ci(hardware, "mt87")) {
+        info.is_mediatek = true;
+    }
+    if (!info.is_snapdragon &&
+        (info.is_mediatek ||
+         contains_ci(soc_model, "mali") || contains_ci(soc_model, "exynos") ||
+         contains_ci(soc_model, "tensor") || contains_ci(hardware, "exynos") ||
+         contains_ci(hardware, "samsungexynos"))) {
+        info.is_mali = true;
+    }
+}
 
 inline std::string read_trimmed_file(const char *path) {
     std::ifstream in(path);
@@ -177,14 +260,8 @@ inline std::string read_trimmed_file(const char *path) {
 inline FreedrenoInfo probe_freedreno_environment() {
     FreedrenoInfo info;
 #if defined(__linux__)
-    auto contains_ci = [](const std::string &hay, const char *needle) {
-        if (hay.empty() || !needle) return false;
-        std::string h = hay;
-        std::string n = needle;
-        for (char &c : h) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-        for (char &c : n) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-        return h.find(n) != std::string::npos;
-    };
+    info.total_ram_mb = read_total_ram_mb();
+    info.is_low_ram = (info.total_ram_mb > 0 && info.total_ram_mb <= 4608ull);
 #if defined(__ANDROID__)
     auto read_prop = [](const char *name) -> std::string {
         char buf[PROP_VALUE_MAX]{};
@@ -195,17 +272,7 @@ inline FreedrenoInfo probe_freedreno_environment() {
     const std::string soc_mfr = read_prop("ro.soc.manufacturer");
     const std::string board_plat = read_prop("ro.board.platform");
     const std::string hardware = read_prop("ro.hardware");
-    info.soc_model = !soc_model.empty() ? soc_model
-                   : (!board_plat.empty() ? board_plat : hardware);
-    if (contains_ci(soc_mfr, "qualcomm") || contains_ci(soc_mfr, "qti") ||
-        contains_ci(soc_model, "sm8") || contains_ci(soc_model, "sm7") ||
-        contains_ci(soc_model, "sdm") || contains_ci(soc_model, "snapdragon") ||
-        contains_ci(board_plat, "kona") || contains_ci(board_plat, "lahaina") ||
-        contains_ci(board_plat, "taro") || contains_ci(board_plat, "kalama") ||
-        contains_ci(board_plat, "pineapple") || contains_ci(board_plat, "sun") ||
-        contains_ci(hardware, "qcom")) {
-        info.is_snapdragon = true;
-    }
+    classify_mobile_soc(soc_mfr, soc_model, board_plat, hardware, info);
     const char *android_icd_candidates[] = {
         "/vendor/lib64/hw/vulkan.adreno.so",
         "/system/vendor/lib64/hw/vulkan.adreno.so",
@@ -219,18 +286,33 @@ inline FreedrenoInfo probe_freedreno_environment() {
             break;
         }
     }
+    std::vector<std::string> mali_icd_candidates = {
+        "/vendor/lib64/hw/vulkan.mali.so",
+        "/system/vendor/lib64/hw/vulkan.mali.so",
+        "/vendor/lib64/egl/libGLES_mali.so",
+        "/system/vendor/lib64/egl/libGLES_mali.so",
+        "/dev/mali0"
+    };
+    if (!board_plat.empty()) {
+        mali_icd_candidates.insert(mali_icd_candidates.begin(),
+            "/vendor/lib64/hw/vulkan." + board_plat + ".so");
+    }
+    for (const auto &cand : mali_icd_candidates) {
+        std::error_code ec;
+        if (std::filesystem::exists(cand, ec)) {
+            info.mali_icd_found = true;
+            info.is_mali = true;
+            if (info.icd_path.empty()) info.icd_path = cand;
+            break;
+        }
+    }
 #else
-    info.soc_model = read_trimmed_file("/proc/device-tree/model");
-    if (info.soc_model.empty()) {
-        info.soc_model = read_trimmed_file("/sys/devices/soc0/soc_id");
+    std::string model = read_trimmed_file("/proc/device-tree/model");
+    if (model.empty()) {
+        model = read_trimmed_file("/sys/devices/soc0/soc_id");
     }
     std::string compat = read_trimmed_file("/proc/device-tree/compatible");
-    if (contains_ci(info.soc_model, "qualcomm") || contains_ci(info.soc_model, "snapdragon") ||
-        contains_ci(info.soc_model, "qcom") || contains_ci(info.soc_model, "sm8") ||
-        contains_ci(info.soc_model, "sdm8") || contains_ci(info.soc_model, "adreno") ||
-        contains_ci(compat, "qcom,")) {
-        info.is_snapdragon = true;
-    }
+    classify_mobile_soc("", model, compat, "", info);
 
     const char *icd_candidates[] = {
         "/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json",
@@ -243,6 +325,20 @@ inline FreedrenoInfo probe_freedreno_environment() {
         if (std::filesystem::exists(cand, ec)) {
             info.freedreno_icd_found = true;
             info.icd_path = cand;
+            break;
+        }
+    }
+    const char *mali_linux_candidates[] = {
+        "/usr/share/vulkan/icd.d/panfrost_icd.aarch64.json",
+        "/usr/share/vulkan/icd.d/mali_icd.aarch64.json",
+        "/dev/mali0"
+    };
+    for (const char *cand : mali_linux_candidates) {
+        std::error_code ec;
+        if (std::filesystem::exists(cand, ec)) {
+            info.mali_icd_found = true;
+            info.is_mali = true;
+            if (info.icd_path.empty()) info.icd_path = cand;
             break;
         }
     }
