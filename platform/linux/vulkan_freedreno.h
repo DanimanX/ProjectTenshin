@@ -180,7 +180,13 @@ inline bool contains_ci(const std::string &hay, const char *needle) {
 inline bool is_mali_gpu_name(const char *gpu_name) {
     if (!gpu_name || gpu_name[0] == '\0') return false;
     const std::string s(gpu_name);
+    if (contains_ci(s, "adreno")) return false;
     return contains_ci(s, "mali") || contains_ci(s, "immortalis") || contains_ci(s, "powervr");
+}
+
+inline bool is_adreno_gpu_name(const char *gpu_name) {
+    if (!gpu_name || gpu_name[0] == '\0') return false;
+    return contains_ci(std::string(gpu_name), "adreno");
 }
 
 inline uint64_t parse_meminfo_total_mb(const std::string &meminfo_text) {
@@ -273,12 +279,15 @@ inline FreedrenoInfo probe_freedreno_environment() {
     const std::string board_plat = read_prop("ro.board.platform");
     const std::string hardware = read_prop("ro.hardware");
     classify_mobile_soc(soc_mfr, soc_model, board_plat, hardware, info);
-    const char *android_icd_candidates[] = {
+    std::vector<std::string> android_icd_candidates = {
         "/vendor/lib64/hw/vulkan.adreno.so",
         "/system/vendor/lib64/hw/vulkan.adreno.so",
         "/vendor/lib64/libvulkan_freedreno.so"
     };
-    for (const char *cand : android_icd_candidates) {
+    if (info.is_snapdragon && !board_plat.empty()) {
+        android_icd_candidates.push_back("/vendor/lib64/hw/vulkan." + board_plat + ".so");
+    }
+    for (const auto &cand : android_icd_candidates) {
         std::error_code ec;
         if (std::filesystem::exists(cand, ec)) {
             info.freedreno_icd_found = true;
@@ -286,24 +295,26 @@ inline FreedrenoInfo probe_freedreno_environment() {
             break;
         }
     }
-    std::vector<std::string> mali_icd_candidates = {
-        "/vendor/lib64/hw/vulkan.mali.so",
-        "/system/vendor/lib64/hw/vulkan.mali.so",
-        "/vendor/lib64/egl/libGLES_mali.so",
-        "/system/vendor/lib64/egl/libGLES_mali.so",
-        "/dev/mali0"
-    };
-    if (!board_plat.empty()) {
-        mali_icd_candidates.insert(mali_icd_candidates.begin(),
-            "/vendor/lib64/hw/vulkan." + board_plat + ".so");
-    }
-    for (const auto &cand : mali_icd_candidates) {
-        std::error_code ec;
-        if (std::filesystem::exists(cand, ec)) {
-            info.mali_icd_found = true;
-            info.is_mali = true;
-            if (info.icd_path.empty()) info.icd_path = cand;
-            break;
+    if (!info.is_snapdragon && !info.freedreno_icd_found) {
+        std::vector<std::string> mali_icd_candidates = {
+            "/vendor/lib64/hw/vulkan.mali.so",
+            "/system/vendor/lib64/hw/vulkan.mali.so",
+            "/vendor/lib64/egl/libGLES_mali.so",
+            "/system/vendor/lib64/egl/libGLES_mali.so",
+            "/dev/mali0"
+        };
+        if (info.is_mediatek && !board_plat.empty()) {
+            mali_icd_candidates.insert(mali_icd_candidates.begin(),
+                "/vendor/lib64/hw/vulkan." + board_plat + ".so");
+        }
+        for (const auto &cand : mali_icd_candidates) {
+            std::error_code ec;
+            if (std::filesystem::exists(cand, ec)) {
+                info.mali_icd_found = true;
+                info.is_mali = true;
+                if (info.icd_path.empty()) info.icd_path = cand;
+                break;
+            }
         }
     }
 #else

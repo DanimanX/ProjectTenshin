@@ -112,6 +112,9 @@ static void test_mediatek_mali_and_ram_detection() {
     assert(is_mali_gpu_name("Immortalis-G715 MC11"));
     assert(is_mali_gpu_name("PowerVR Rogue GE8320"));
     assert(!is_mali_gpu_name("Adreno (TM) 740"));
+    assert(is_adreno_gpu_name("Adreno (TM) 740"));
+    assert(is_adreno_gpu_name("Adreno (TM) 825"));
+    assert(!is_adreno_gpu_name("Mali-G57 MC2"));
     assert(!is_mali_gpu_name(nullptr));
 
     // /proc/meminfo parsing (4 GB Galaxy A14 reports ~3.7 GB)

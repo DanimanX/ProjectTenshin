@@ -3963,8 +3963,10 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     const char *gpu_driver_info = dev_props
         ? SDL_GetStringProperty(dev_props, SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING, "")
         : "";
-    const bool is_mali_gpu = freedreno.is_mali || freedreno.is_mediatek ||
-                             projecttenshin::vulkan::is_mali_gpu_name(gpu_name);
+    const bool is_adreno_gpu = projecttenshin::vulkan::is_adreno_gpu_name(gpu_name);
+    const bool is_mali_gpu = !is_adreno_gpu &&
+                             (freedreno.is_mali || freedreno.is_mediatek ||
+                              projecttenshin::vulkan::is_mali_gpu_name(gpu_name));
     const bool is_low_ram = freedreno.is_low_ram;
 
     float scale = 1.0f;
